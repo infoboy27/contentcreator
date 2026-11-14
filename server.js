@@ -1143,6 +1143,12 @@ const studioSettingsDefaults = {
   realClips: false,
   // Pagina de Facebook donde sale cada canal ("" = ninguna; sin valor = la de facebookDestinations).
   facebookPages: {},
+  // Voz ElevenLabs (Crystal) solo en los primeros N videos reales de cada semana; el resto usa Piper.
+  elevenLabs: {
+    enabled: false,
+    perWeek: 2,
+    destinations: ['religioso'],
+  },
 };
 let studioSettingsCache = null;
 
@@ -1158,6 +1164,7 @@ function studioSettings() {
           ...saved,
           voiceSpeed: { ...studioSettingsDefaults.voiceSpeed, ...(saved.voiceSpeed || {}) },
           facebookPages: { ...studioSettingsDefaults.facebookPages, ...(saved.facebookPages || {}) },
+          elevenLabs: { ...studioSettingsDefaults.elevenLabs, ...(saved.elevenLabs || {}) },
         },
       };
     }
@@ -1504,6 +1511,163 @@ async function generateSpeech(text, destinationId = null, { format = 'mp3', forc
   );
 }
 
+// ---------------------------------------------------------------------------
+// ElevenLabs: voz premium limitada (por defecto 2 videos por semana). Si algo falla
+// (sin clave, sin cuota, error HTTP, duracion fuera de rango) el video sigue con Piper.
+const elevenLabsApiKey = process.env.ELEVENLABS_API_KEY || '';
+const elevenLabsVoiceId = process.env.ELEVENLABS_VOICE_ID || '';
+const elevenLabsModel = process.env.ELEVENLABS_MODEL || 'eleven_multilingual_v2';
+const elevenLabsUsagePath = path.join(dataDir, 'elevenlabs-usage.json');
+
+// Semana de lunes a domingo en hora local: la clave es la fecha del lunes.
+function localWeekKey(time = Date.now()) {
+  const day = new Date(`${localDateKey(time)}T12:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7));
+  return day.toISOString().slice(0, 10);
+}
+
+function elevenLabsUsage() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(elevenLabsUsagePath, 'utf8'));
+    return Array.isArray(saved.videos) ? saved : { videos: [] };
+  } catch {
+    return { videos: [] };
+  }
+}
+
+function elevenLabsWeekStatus(time = Date.now()) {
+  const settings = studioSettings().elevenLabs;
+  const week = localWeekKey(time);
+  const used = elevenLabsUsage().videos.filter((video) => video.week === week && !video.failed).length;
+  return {
+    configured: Boolean(elevenLabsApiKey && elevenLabsVoiceId),
+    enabled: Boolean(settings.enabled),
+    week,
+    used,
+    perWeek: settings.perWeek,
+    remaining: Math.max(0, settings.perWeek - used),
+    destinations: settings.destinations,
+  };
+}
+
+function recordElevenLabsVideo(entry) {
+  const usage = elevenLabsUsage();
+  usage.videos.push({ week: localWeekKey(), at: new Date().toISOString(), ...entry });
+  usage.videos = usage.videos.slice(-200);
+  writeJson(elevenLabsUsagePath, usage);
+  fs.chmodSync(elevenLabsUsagePath, 0o600);
+}
+
+async function elevenLabsCharactersLeft() {
+  const response = await fetch('https://api.elevenlabs.io/v1/user/subscription', {
+    headers: { 'xi-api-key': elevenLabsApiKey },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error(`ElevenLabs suscripcion HTTP ${response.status}`);
+  const payload = await response.json();
+  return Number(payload.character_limit || 0) - Number(payload.character_count || 0);
+}
+
+// Decide (antes de gastar nada) si este video lleva voz ElevenLabs. Devuelve un motivo si no.
+async function elevenLabsDecision(destinationId, script, { test = false, force = false } = {}) {
+  const status = elevenLabsWeekStatus();
+  if (!status.configured) return { use: false, reason: 'sin ELEVENLABS_API_KEY/VOICE_ID' };
+  if (!force) {
+    if (test) return { use: false, reason: 'las pruebas no gastan cuota' };
+    if (!status.enabled) return { use: false, reason: 'desactivado en Ajustes' };
+    if (!status.destinations.includes(destinationId)) return { use: false, reason: `canal ${destinationId} no incluido` };
+    if (status.remaining <= 0) return { use: false, reason: `cupo semanal usado (${status.used}/${status.perWeek})` };
+  }
+  try {
+    const left = await elevenLabsCharactersLeft();
+    const needed = Math.ceil(speechText(script).length * 1.05);
+    if (left < needed) return { use: false, reason: `cuota insuficiente (${left} caracteres, hacen falta ${needed})` };
+    return { use: true, left, needed };
+  } catch (error) {
+    return { use: false, reason: error.message };
+  }
+}
+
+async function generateElevenLabsSpeech(text, { speed = 1 } = {}) {
+  const response = await fetch(
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(elevenLabsVoiceId)}?output_format=mp3_44100_128`,
+    {
+      method: 'POST',
+      headers: { 'xi-api-key': elevenLabsApiKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
+      body: JSON.stringify({
+        text: speechText(text),
+        model_id: elevenLabsModel,
+        language_code: elevenLabsModel.includes('v2_5') ? 'es' : undefined,
+        voice_settings: { stability: 0.5, similarity_boost: 0.75, style: 0, use_speaker_boost: true, speed: Math.min(1.2, Math.max(0.7, speed)) },
+      }),
+      signal: AbortSignal.timeout(3 * 60 * 1000),
+    },
+  );
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => '')).slice(0, 200);
+    throw new Error(`ElevenLabs TTS HTTP ${response.status} ${detail}`);
+  }
+  const audio = Buffer.from(await response.arrayBuffer());
+  if (audio.length < 1000) throw new Error('ElevenLabs devolvio un audio vacio');
+  return audio;
+}
+
+// Una llamada por escena (mejor entonacion que por frase); mismos tiempos y pausas que Piper.
+async function synthesizeScenesElevenLabs(plan, workDir, { speed = 1 } = {}) {
+  const scenes = [];
+  let elapsed = 0;
+  for (const [index, scene] of plan.scenes.entries()) {
+    const srcPath = path.join(workDir, `voice-el-${index + 1}.mp3`);
+    const wavPath = path.join(workDir, `voice-el-${index + 1}.wav`);
+    fs.writeFileSync(srcPath, await generateElevenLabsSpeech(scene.narration, { speed }), { mode: 0o600 });
+    const trimmedPath = `${wavPath}.trim.wav`;
+    await runCommand('ffmpeg', ['-y', '-v', 'error', '-i', srcPath, '-af', 'aresample=48000', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', trimmedPath]);
+    const speech = await probeMediaDuration(trimmedPath);
+    await runCommand('ffmpeg', ['-y', '-v', 'error', '-i', trimmedPath, '-af', `apad=pad_dur=${studioSettings().scenePause}`, '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', wavPath]);
+    for (const file of [srcPath, trimmedPath]) fs.rmSync(file, { force: true });
+    const total = await probeMediaDuration(wavPath);
+    scenes.push({ ...scene, wavPath, start: elapsed, speechEnd: elapsed + speech, end: elapsed + total });
+    elapsed += total;
+  }
+  return { scenes, providers: new Set(['elevenlabs']), audioDuration: elapsed, speechDuration: scenes[scenes.length - 1].speechEnd };
+}
+
+// Rehace la locucion ya aprobada con ElevenLabs. Si no cabe en 60-95 s o falla, devuelve null (queda Piper).
+async function upgradeVoiceWithElevenLabs(plan, destination, workDir, script, { test = false, force = false } = {}) {
+  const decision = await elevenLabsDecision(destination.id, script, { test, force });
+  if (!decision.use) {
+    logStep(`voz ElevenLabs: no (${decision.reason})`);
+    return null;
+  }
+  logStep(`voz ElevenLabs: si (${decision.needed} de ${decision.left} caracteres)`);
+  let charsUsed = 0;
+  try {
+    let voice = await synthesizeScenesElevenLabs(plan, workDir);
+    charsUsed += decision.needed;
+    const tooShort = voice.speechDuration < minimumNarrationSeconds + 0.5;
+    const tooLong = voice.speechDuration > maximumNarrationSeconds;
+    if (tooShort || tooLong) {
+      const target = tooShort ? minimumNarrationSeconds + 3 : maximumNarrationSeconds - 5;
+      const speed = Math.min(1.15, Math.max(0.85, voice.speechDuration / target));
+      const left = await elevenLabsCharactersLeft().catch(() => 0);
+      if (left < decision.needed) throw new Error(`duracion ${voice.speechDuration.toFixed(1)}s y sin cuota para corregirla`);
+      logStep(`voz ElevenLabs de ${voice.speechDuration.toFixed(1)}s; ajustando velocidad a ${speed.toFixed(2)}`);
+      voice = await synthesizeScenesElevenLabs(plan, workDir, { speed });
+      charsUsed += decision.needed;
+      if (voice.speechDuration < minimumNarrationSeconds || voice.speechDuration > maximumNarrationSeconds) {
+        throw new Error(`duracion ${voice.speechDuration.toFixed(1)}s fuera de rango`);
+      }
+    }
+    if (!force) recordElevenLabsVideo({ destinationId: destination.id, workDir: path.basename(workDir), chars: charsUsed, seconds: Number(voice.speechDuration.toFixed(1)) });
+    return voice;
+  } catch (error) {
+    logStep(`voz ElevenLabs fallo (${error.message}); se queda la voz Piper`);
+    for (const file of fs.readdirSync(workDir).filter((name) => name.startsWith('voice-el-'))) fs.rmSync(path.join(workDir, file), { force: true });
+    if (charsUsed && !force) recordElevenLabsVideo({ destinationId: destination.id, workDir: path.basename(workDir), chars: charsUsed, failed: true });
+    return null;
+  }
+}
+
 async function transcribeWordsLocal(audio) {
   const form = new FormData();
   form.append('file', new Blob([audio], { type: 'audio/wav' }), 'voice.wav');
@@ -1639,7 +1803,7 @@ async function synthesizeScenes(plan, destination, workDir, { forceLocal, speed 
   return { scenes, providers, audioDuration: elapsed, speechDuration: scenes[scenes.length - 1].speechEnd };
 }
 
-async function generateQualifiedVideoPlan({ destination, idea, generationVersion, workDir, forceLocal = false }) {
+async function generateQualifiedVideoPlan({ destination, idea, generationVersion, workDir, forceLocal = false, test = false, forceElevenLabs = false }) {
   const recentScripts = recentVideoScripts(destination.id);
   const passage = destination.id === 'religioso' ? await chooseBiblePassage(idea, generationVersion, recentScripts, { forceLocal }) : null;
   if (passage) logStep(`pasaje elegido: ${passage[0]}`);
@@ -1678,6 +1842,14 @@ async function generateQualifiedVideoPlan({ destination, idea, generationVersion
       const speed = Math.min(1.25, Math.max(0.82, baseSpeed * (voice.speechDuration / target)));
       logStep(`locucion de ${voice.speechDuration.toFixed(1)}s; ajustando velocidad a ${speed.toFixed(2)}`);
       voice = await synthesizeScenes(plan, destination, workDir, { forceLocal, speed });
+    }
+    if (voice.speechDuration >= minimumNarrationSeconds && voice.speechDuration <= maximumNarrationSeconds) {
+      // Guion y duracion ya aprobados con Piper (gratis): recien ahora se gasta cuota de ElevenLabs.
+      const premium = await upgradeVoiceWithElevenLabs(plan, destination, workDir, script, { test, force: forceElevenLabs });
+      if (premium) {
+        for (const scene of voice.scenes) fs.rmSync(scene.wavPath, { force: true });
+        voice = premium;
+      }
     }
     const { scenes, providers, audioDuration, speechDuration } = voice;
     if (speechDuration < minimumNarrationSeconds) {
@@ -2099,6 +2271,7 @@ async function renderAutomatedVideo({
   supersedesContentId = null,
   test = false,
   forceLocal = false,
+  forceElevenLabs = false,
   cinematicLook = studioSettings().cinematicLook,
   // En peliculas los clips de stock quedaban de relleno (nubes, luz): solo se usan en Vida con Dios.
   realClips = studioSettings().realClips && realClipsDestinations.includes(destination.id),
@@ -2123,6 +2296,8 @@ async function renderAutomatedVideo({
     generationVersion,
     workDir,
     forceLocal,
+    test,
+    forceElevenLabs,
   });
   const { script, scenes, speechDuration, audioPath } = narration;
   const duration = Math.max(minimumVideoSeconds, Math.ceil((narration.audioDuration + 0.6) * 10) / 10);
@@ -4738,6 +4913,7 @@ function studioState() {
     job: studioJobView(activeVideoJob || lastVideoJob),
     busy: Boolean(activeVideoJob),
     settings: studioSettings(),
+    elevenLabs: elevenLabsWeekStatus(),
     destinations,
     items,
     tests,
@@ -4779,6 +4955,13 @@ async function saveStudioSettings(body) {
     cinematicLook: body.cinematicLook === undefined ? current.cinematicLook : Boolean(body.cinematicLook),
     realClips: body.realClips === undefined ? current.realClips : Boolean(body.realClips),
     facebookPages: { ...current.facebookPages },
+    elevenLabs: {
+      enabled: body.elevenLabs?.enabled === undefined ? current.elevenLabs.enabled : Boolean(body.elevenLabs.enabled),
+      perWeek: Math.round(clamp(body.elevenLabs?.perWeek, 0, 14, current.elevenLabs.perWeek)),
+      destinations: Array.isArray(body.elevenLabs?.destinations)
+        ? body.elevenLabs.destinations.filter((id) => ['religioso', 'fanspeliculas'].includes(id))
+        : current.elevenLabs.destinations,
+    },
   };
   if (body.facebookPages && typeof body.facebookPages === 'object') {
     const connected = new Set((await facebookConnectedPages()).map((page) => page.pageId));

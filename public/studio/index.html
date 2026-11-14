@@ -195,7 +195,7 @@ ol.steps li { margin-bottom: 4px; }
               <button data-v="local">IA local (gratis)</button>
             </div>
           </label>
-          <p class="small muted">Las imágenes, la voz y los subtítulos siempre usan la IA local. Si el proveedor del guion falla, se usa el otro como respaldo.</p>
+          <p class="small muted">Las imágenes y los subtítulos siempre usan la IA local; la voz también, salvo los videos con ElevenLabs (abajo). Si el proveedor del guion falla, se usa el otro como respaldo.</p>
           <h2 style="margin-top:20px">Voz</h2>
           <label class="field"><span>Modelo de voz (speaches)</span><select id="voiceModel"></select></label>
           <label class="field"><span>Velocidad · Vida con Dios</span><div class="range"><input type="range" id="speedRel" min="0.75" max="1.2" step="0.01"><output></output></div></label>
@@ -203,6 +203,12 @@ ol.steps li { margin-bottom: 4px; }
           <label class="field"><span>Pausa entre frases (s)</span><div class="range"><input type="range" id="sentencePause" min="0" max="0.6" step="0.02"><output></output></div></label>
           <label class="field"><span>Pausa entre escenas (s)</span><div class="range"><input type="range" id="scenePause" min="0.2" max="1" step="0.05"><output></output></div></label>
           <label class="row" style="margin-bottom:16px"><input type="checkbox" id="voiceNatural"> <span>Procesar la voz para que suene más natural (ecualización y sala)</span></label>
+          <h2 style="margin-top:20px">Voz ElevenLabs (Crystal)</h2>
+          <label class="row" style="margin-bottom:8px"><input type="checkbox" id="elEnabled"> <span>Usar la voz Crystal de ElevenLabs en algunos videos (el resto sigue con Piper)</span></label>
+          <label class="field"><span>Videos por semana con ElevenLabs</span><input type="number" id="elPerWeek" min="0" max="14" step="1"></label>
+          <label class="row" style="margin-bottom:8px"><input type="checkbox" id="elRel"> <span>Vida con Dios</span></label>
+          <label class="row" style="margin-bottom:8px"><input type="checkbox" id="elPel"> <span>Películas</span></label>
+          <p class="small muted" id="elStatus" style="margin-bottom:16px">Se usan los primeros videos reales de cada semana (lunes a domingo). Las pruebas no gastan cuota. Si falla o no hay cuota, el video sale con Piper.</p>
           <h2 style="margin-top:20px">Realismo</h2>
           <label class="row" style="margin-bottom:8px"><input type="checkbox" id="cinematicLook"> <span>Look cine: grano, color de película y leve cámara en mano</span></label>
           <label class="row" style="margin-bottom:8px"><input type="checkbox" id="realClips"> <span>Clips reales (solo Vida con Dios): tomas de apoyo de Pixabay (manos, Biblia, luz, lugares) entre las imágenes IA</span></label>
@@ -749,6 +755,13 @@ async function renderSettings() {
   $('#voiceNatural').checked = s.voiceNatural;
   $('#cinematicLook').checked = Boolean(s.cinematicLook);
   $('#realClips').checked = Boolean(s.realClips);
+  const el = s.elevenLabs || { enabled: false, perWeek: 2, destinations: ['religioso'] };
+  $('#elEnabled').checked = Boolean(el.enabled);
+  $('#elPerWeek').value = el.perWeek;
+  $('#elRel').checked = el.destinations.includes('religioso');
+  $('#elPel').checked = el.destinations.includes('fanspeliculas');
+  const es = state.elevenLabs;
+  if (es) $('#elStatus').textContent = (es.configured ? `Esta semana (desde el ${es.week}): ${es.used} de ${es.perWeek} usados.` : 'Falta ELEVENLABS_API_KEY / ELEVENLABS_VOICE_ID en el .env.') + ' Las pruebas no gastan cuota. Si falla o no hay cuota, el video sale con Piper.';
   try {
     const { voices } = await api('voices');
     $('#voiceModel').innerHTML = voices.map((v) => `<option value="${esc(v.id)}" ${v.id === s.voiceModel ? 'selected' : ''}>${esc(v.id.replace('speaches-ai/piper-', ''))}</option>`).join('');
@@ -769,6 +782,11 @@ $('#saveSettings').addEventListener('click', async () => {
       voiceNatural: $('#voiceNatural').checked,
       cinematicLook: $('#cinematicLook').checked,
       realClips: $('#realClips').checked,
+      elevenLabs: {
+        enabled: $('#elEnabled').checked,
+        perWeek: Number($('#elPerWeek').value),
+        destinations: [$('#elRel').checked && 'religioso', $('#elPel').checked && 'fanspeliculas'].filter(Boolean),
+      },
       ...($('#fbReligioso').dataset.loaded ? { facebookPages: { religioso: $('#fbReligioso').value, fanspeliculas: $('#fbPeliculas').value } } : {}),
     });
     state.settings = result.settings;

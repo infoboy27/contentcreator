@@ -8,7 +8,7 @@ const { parseVideoCommand, generateQualifiedVideoPlan } = require('/app/server.j
     const parsed = parseVideoCommand(command);
     const workDir = process.env.KEEP_DIR || fs.mkdtempSync('/tmp/plan-'); fs.mkdirSync(workDir, { recursive: true });
     try {
-      const r = await generateQualifiedVideoPlan({ destination: parsed.destination, idea: parsed.idea, generationVersion: 1, workDir, forceLocal: process.env.HYBRID !== '1' });
+      const r = await generateQualifiedVideoPlan({ destination: parsed.destination, idea: parsed.idea, generationVersion: 1, workDir, forceLocal: process.env.HYBRID !== '1', test: true, forceElevenLabs: process.env.EL === '1' });
       console.log('OK', command, '| guion', r.scriptModel, '| dir', workDir, '| intento', r.scriptAttempt, '| voz', r.speechDuration.toFixed(1), 's | cita', r.bibleReference, r.bibleReferenceInserted ? '(insertada)' : '');
       console.log('   HOOK:', r.hook);
       console.log('   ' + r.scenes.map((s) => s.narration).join('\n   '));
