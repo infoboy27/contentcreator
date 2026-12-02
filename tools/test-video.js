@@ -5,11 +5,13 @@
 // Prueba: genera videos 100% con IA local, sin publicar ni registrar en la cola de aprobacion.
 // Uso: node /app/data/test-local-video.js "GENERAR VIDEO RELIGIOSO 1" [...]
 const { parseVideoCommand, renderAutomatedVideo } = require('/app/server.js');
+const { applyCustomIdea } = require('/app/server.js');
 
 (async () => {
   for (const command of process.argv.slice(2)) {
     try {
       const parsed = parseVideoCommand(command);
+      if (process.env.IDEA) applyCustomIdea(parsed, process.env.IDEA); // IDEA="tema" prueba un tema concreto
       const result = await renderAutomatedVideo({ ...parsed, generationVersion: 1, test: true, forceLocal: process.env.HYBRID !== '1', forceElevenLabs: process.env.EL === '1',
         ...(process.env.LOOK ? { cinematicLook: process.env.LOOK === '1' } : {}),
         ...(process.env.CLIPS ? { realClips: process.env.CLIPS === '1' } : {}),

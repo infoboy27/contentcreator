@@ -1055,6 +1055,7 @@ function displayBrandForDestination(destination) {
 
 function recentVideoScripts(destinationId, limit = 8) {
   return generatedVideoCandidates(destinationId)
+    .filter((item) => !item.metadata?.compilation)
     .map((item) => item.metadata?.script)
     .filter(Boolean)
     .slice(0, limit);
@@ -1078,8 +1079,9 @@ function scriptQualityReport(script, destination, idea, recentScripts = []) {
     'vamos a comentarlo sin spoilers innecesarios y con recomendaciones concretas',
   ];
   const problems = [];
-  if (words < minimumScriptWords - 15) problems.push(`solo tiene ${words} palabras; necesita al menos ${minimumScriptWords}`);
-  if (words > maximumScriptWords + 60) problems.push(`tiene ${words} palabras; el maximo es ${maximumScriptWords}`);
+  const format = videoFormatFor(destination.id);
+  if (words < format.minWords - 10) problems.push(`solo tiene ${words} palabras; necesita al menos ${format.minWords}`);
+  if (words > format.maxWords + Math.round(format.maxWords * 0.25)) problems.push(`tiene ${words} palabras; el maximo es ${format.maxWords}`);
   if (mentionedTopicWords.length < requiredTopicWords) problems.push('no desarrolla de forma suficientemente concreta el tema solicitado');
   if (repeatedSentences > 0) problems.push('repite oraciones dentro del mismo guion');
   if (maximumSimilarity > 0.24) problems.push(`se parece demasiado a un guion anterior (${maximumSimilarity.toFixed(2)})`);
@@ -1149,6 +1151,8 @@ const studioSettingsDefaults = {
     perWeek: 2,
     destinations: ['religioso'],
   },
+  // Duracion por canal: "corto" (35-58 s, recomendado por los datos) o "clasico" (60-95 s).
+  videoFormat: { religioso: 'corto', fanspeliculas: 'corto' },
 };
 let studioSettingsCache = null;
 
@@ -1165,6 +1169,7 @@ function studioSettings() {
           voiceSpeed: { ...studioSettingsDefaults.voiceSpeed, ...(saved.voiceSpeed || {}) },
           facebookPages: { ...studioSettingsDefaults.facebookPages, ...(saved.facebookPages || {}) },
           elevenLabs: { ...studioSettingsDefaults.elevenLabs, ...(saved.elevenLabs || {}) },
+          videoFormat: { ...studioSettingsDefaults.videoFormat, ...(saved.videoFormat || {}) },
         },
       };
     }
@@ -1184,6 +1189,32 @@ function localVoiceFor(destinationId) {
 }
 const videoFps = 30;
 const pixabayApiKey = process.env.PIXABAY_API_KEY || '';
+// Formato por canal. Datos de YouTube (2026-12-01): los Shorts de 30-50 s se ven completos y en bucle;
+// los de 80-90 s se abandonan a la mitad. Se puede volver al formato clasico en Studio > Ajustes > Duracion.
+const videoFormatPresets = {
+  corto: {
+    religioso: { minSeconds: 35, maxSeconds: 52, scenes: 6, sceneWords: [16, 20] },
+    fanspeliculas: { minSeconds: 40, maxSeconds: 58, scenes: 7, sceneWords: [16, 20] },
+  },
+  clasico: {
+    religioso: { minSeconds: 60, maxSeconds: 95, scenes: 9, sceneWords: [19, 23] },
+    fanspeliculas: { minSeconds: 60, maxSeconds: 95, scenes: 9, sceneWords: [19, 23] },
+  },
+};
+
+function videoFormatFor(destinationId) {
+  const preset = studioSettings().videoFormat?.[destinationId] === 'clasico' ? 'clasico' : 'corto';
+  const format = videoFormatPresets[preset][destinationId] || videoFormatPresets.clasico.religioso;
+  return {
+    ...format,
+    preset,
+    minWords: format.scenes * format.sceneWords[0],
+    maxWords: format.scenes * format.sceneWords[1],
+    // Escena (1-based) donde va la cita biblica.
+    passageScene: format.scenes >= 9 ? 4 : 3,
+  };
+}
+
 const realClipsDestinations = ['religioso'];
 // Look de pelicula: leve camara en mano, menos nitidez, color de cine, vineta y grano.
 const cinematicLookFilter = [
@@ -1271,8 +1302,9 @@ const videoPlanSchema = {
         required: ['narration', 'visual'],
       },
     },
+    pinned_comment: { type: 'string' },
   },
-  required: ['hook', 'protagonist', 'scenes'],
+  required: ['hook', 'protagonist', 'scenes', 'pinned_comment'],
 };
 
 // Pasajes conocidos para que un modelo pequeno no invente citas.
@@ -1343,53 +1375,75 @@ function hasBibleReference(text, ref) {
 }
 
 // Si el modelo olvida la cita, se inserta con su sentido correcto en la escena 4.
-function ensureBibleReference(plan, passage) {
+function ensureBibleReference(plan, passage, passageScene = 4) {
   const [ref, gist] = passage;
   if (plan.scenes.some((scene) => hasBibleReference(scene.narration, ref))) return false;
-  const target = plan.scenes[Math.min(3, plan.scenes.length - 1)];
+  const target = plan.scenes[Math.min(passageScene - 1, plan.scenes.length - 1)];
   if (target) target.narration = `${ref} nos recuerda que ${gist}. ${target.narration}`;
   return true;
 }
 
-function buildVideoPlanPrompt({ destination, idea, generationVersion, recentScripts, feedback, passage }) {
+function buildVideoPlanPrompt({ destination, idea, generationVersion, recentScripts, feedback, passage, facts = null }) {
+  const format = videoFormatFor(destination.id);
+  const n = format.scenes;
+  const [wordsMin, wordsMax] = format.sceneWords;
   const angles = destination.id === 'religioso'
     ? ['una escena cotidiana concreta', 'una pregunta honesta y una respuesta biblica', 'un contraste antes y despues', 'tres pasos practicos unidos por una sola idea']
-    : ['una comparacion clara', 'una historia breve con conclusion', 'tres observaciones conectadas', 'una pregunta inicial que se resuelve al final'];
+    : ['lo que paso y por que importa', 'una pregunta que el publico se esta haciendo', 'el antes y el despues de la historia', 'tres datos que pocos conocen'];
   const angle = angles[(generationVersion - 1) % angles.length];
-  const channelRules = destination.id === 'religioso'
-    ? [
+  let channelRules;
+  if (destination.id === 'religioso' && n >= 9) {
+    channelRules = [
       'Estructura: escena 1 gancho con una situacion cotidiana concreta en segunda persona; escenas 2-3 lo que se siente y por que duele; escena 4 el giro con el pasaje biblico;',
       'escenas 5-7 que significa el pasaje y como se aplica; escena 8 una accion practica concreta para hoy; escena 9 cierre esperanzador y una invitacion a comentar o compartir.',
-      `OBLIGATORIO: la narracion de la escena 4 empieza con "${passage[0]} nos recuerda que" y explica su idea: ${passage[1]}.`,
-      'No cites otros pasajes. Respeta esa idea; no le agregues promesas que no dice.',
-    ].join(' ')
-    : [
-      'Estructura: escena 1 gancho con una pregunta o afirmacion que despierte curiosidad; escenas 2-7 desarrollan el tema con ejemplos o recomendaciones concretas, cada una con su por que;',
-      'escena 8 resume la idea; escena 9 invita a comentar su favorita.',
-      'Habla de peliculas, series o novelas sin spoilers importantes. Menciona solo titulos muy conocidos de los que estes seguro; no inventes escenas, premios, fechas, actores ni datos.',
     ].join(' ');
+  } else if (destination.id === 'religioso') {
+    channelRules = [
+      'Estructura: escena 1 gancho que nombra un dolor o situacion concreta en segunda persona (ej. "Si llevas semanas orando y sientes que Dios no responde"); escena 2 lo que se siente y por que duele;',
+      `escena ${format.passageScene} el giro con el pasaje biblico; las siguientes, que significa y una accion practica concreta; la ultima, cierre esperanzador con una pregunta corta para que comenten.`,
+    ].join(' ');
+  } else {
+    channelRules = [
+      'El canal comenta farandula y telenovelas/series (dominicanas, mexicanas y turcas) para fans latinos, con opinion propia y tono cercano, nunca cruel.',
+      `Estructura: escena 1 gancho con el dato mas llamativo; escenas 2 a ${n - 2} cuentan que paso o de que trata, con contexto y por que importa a los fans; escena ${n - 1} tu opinion o lo que podria venir; escena ${n} una pregunta concreta para que comenten.`,
+      facts?.length
+        ? 'Usa SOLO los hechos de las noticias de abajo. Atribuyelos ("segun medios", "se reporta", "en entrevista dijo"). Si algo no esta en las noticias, no lo afirmes.'
+        : 'No hay noticias de apoyo: habla solo de la obra (trama, personajes, por que engancho) con lo ampliamente conocido. No hagas afirmaciones sobre la vida privada de personas reales.',
+      'Nunca inventes declaraciones, fechas, cifras, romances, peleas, delitos ni enfermedades. Nada de insultos ni burlas sobre el fisico de nadie. Sin spoilers del final sin avisar.',
+    ].join(' ');
+  }
+  if (destination.id === 'religioso') {
+    channelRules += ` OBLIGATORIO: la narracion de la escena ${format.passageScene} empieza con "${passage[0]} nos recuerda que" y explica su idea: ${passage[1]}. No cites otros pasajes. Respeta esa idea; no le agregues promesas que no dice.`;
+  }
   const visualRules = destination.id === 'religioso'
     ? 'Ambientes reales latinoamericanos, luz natural calida y esperanzadora; personas reales con expresiones naturales (sin rostros de famosos); nada oscuro, tetrico ni de terror.'
-    : 'Ambientes de cine en casa, salas de cine, palomitas, pantallas encendidas sin texto legible, personas reales disfrutando; colores vivos; sin actores reales ni personajes con derechos de autor.';
+    : 'NUNCA muestres ni nombres a personas reales ni actores: el campo "visual" no puede contener nombres propios. Usa escenas evocadoras: un set de television con luces, un estudio de radio con microfonos, una sala viendo telenovela, un celular con redes sociales (sin texto legible), una hacienda mexicana, una calle de Estambul, una mansion elegante, una pareja anonima en escena dramatica; colores vivos.';
   const previous = recentScripts.slice(0, 5).map((value, index) => (
     `${index + 1}. ${String(value).replace(/\s+/g, ' ').slice(0, 320)}`
   )).join('\n');
+  const factsText = facts?.length
+    ? `Noticias de apoyo (unica fuente de hechos):\n${facts.map((fact, index) => `${index + 1}. ${fact.title} — ${fact.snippet} (${fact.source}${fact.date ? `, ${fact.date}` : ''})`).join('\n')}`
+    : '';
   return [
     `Crea el plan de un video vertical corto (Reels/Shorts/TikTok) en espanol latino para ${destination.destination}.`,
     `Tema exacto: ${idea}`,
     `Version de generacion: ${generationVersion}. Enfoque narrativo: ${angle}.`,
-    'Devuelve JSON con "hook" y "scenes".',
+    factsText,
+    'Devuelve JSON con "hook", "protagonist", "scenes" y "pinned_comment".',
     '- "hook": frase gancho de 3 a 7 palabras que se mostrara en pantalla al inicio.',
-    '- "protagonist": EN INGLES, aspecto fijo de la persona principal: genero, edad, rasgos, cabello y ropa con colores (ej. "a Latina woman in her 30s with long straight dark brown hair, wearing a mustard yellow sweater and blue jeans").',
-    '- "scenes": EXACTAMENTE 9 escenas en orden. Cada escena tiene:',
-    '  * "narration": 2 oraciones habladas que sumen entre 19 y 23 palabras (cuentalas), en espanol latino, con tildes y signos correctos.',
+    '- "protagonist": EN INGLES, aspecto fijo de la persona principal (anonima, inventada): genero, edad, rasgos, cabello y ropa con colores (ej. "a Latina woman in her 30s with long straight dark brown hair, wearing a mustard yellow sweater and blue jeans").',
+    `- "scenes": EXACTAMENTE ${n} escenas en orden. Cada escena tiene:`,
+    `  * "narration": 1 o 2 oraciones habladas que sumen entre ${wordsMin} y ${wordsMax} palabras (cuentalas), en espanol latino, con tildes y signos correctos.`,
     '  * "visual": descripcion EN INGLES de una sola fotografia realista que muestre literalmente lo que dice esa narracion: sujeto, accion, lugar, luz y tipo de plano (close-up, medium shot o wide shot). Si la narracion es abstracta, muestra a una persona viviendo esa situacion.',
     '  Si la misma persona aparece en varias escenas, define su aspecto una vez (edad, cabello, ropa con colores) y COPIA esa misma descripcion completa en cada "visual" donde aparezca.',
-    `Asi el guion completo queda entre ${minimumScriptWords} y ${maximumScriptWords} palabras (unos 65 a 75 segundos de locucion). Ninguna escena puede pasar de 25 palabras.`,
-    'La primera escena es el gancho: una frase especifica que atrape en los primeros 3 segundos. La ultima escena cierra la idea con una llamada a la accion propia.',
+    `- "pinned_comment": un comentario del canal para fijar debajo del video: una pregunta corta y concreta sobre el tema (maximo 20 palabras) que invite a responder con una experiencia u opinion. Sin emojis ni hashtags.`,
+    `Asi el guion completo queda entre ${format.minWords} y ${format.maxWords} palabras (unos ${format.minSeconds} a ${format.maxSeconds - 5} segundos de locucion). Ninguna escena puede pasar de ${wordsMax + 2} palabras.`,
+    'La primera escena es el gancho: una frase especifica que atrape en los primeros 2 segundos, sin saludos ni introducciones. La ultima escena cierra la idea con una llamada a la accion propia.',
     `Usa en el guion estas palabras clave del tema: ${significantTopicWords(idea).join(', ')}.`,
     'La narracion es SOLO lo que se escucha en voz alta: nunca menciones la pantalla, la camara, la imagen ni lo que el espectador ve; esas descripciones van solo en "visual".',
-    'Habla directo al espectador (tu). No inventes personajes con nombre propio. Todo el guion desarrolla UNA sola idea central y cada escena continua logicamente la anterior.',
+    destination.id === 'religioso'
+      ? 'Habla directo al espectador (tu). No inventes personajes con nombre propio. Todo el guion desarrolla UNA sola idea central y cada escena continua logicamente la anterior.'
+      : 'Habla directo al espectador (tu). Solo nombra personas, novelas o series que aparecen en el tema o en las noticias. Todo el guion desarrolla UNA sola historia y cada escena continua la anterior.',
     'Cada frase debe aportar informacion o progresion; evita relleno, frases comodin, metaforas forzadas, repeticiones y una introduccion que solo repita el titulo.',
     'No uses emojis, hashtags, comillas ni Markdown.',
     channelRules,
@@ -1457,13 +1511,15 @@ function cleanVideoPlan(raw) {
   return {
     hook: polishSpanishText(String(raw?.hook || '').replace(/["“”*#]/g, '').trim()),
     protagonist: String(raw?.protagonist || '').replace(/\s+/g, ' ').trim(),
+    pinnedComment: polishSpanishText(String(raw?.pinned_comment || '').replace(/["“”*#]/g, '').replace(/\s+/g, ' ').trim()).slice(0, 200),
     scenes,
   };
 }
 
 function videoPlanProblems(plan, destination) {
   const problems = [];
-  if (plan.scenes.length < 7 || plan.scenes.length > 11) problems.push(`tiene ${plan.scenes.length} escenas; deben ser entre 8 y 10`);
+  const format = videoFormatFor(destination?.id);
+  if (plan.scenes.length < format.scenes - 1 || plan.scenes.length > format.scenes + 1) problems.push(`tiene ${plan.scenes.length} escenas; deben ser ${format.scenes}`);
   if (!plan.hook || wordCount(plan.hook) > 9) problems.push('el hook debe tener entre 3 y 7 palabras');
   plan.scenes.forEach((scene, index) => {
     // En peliculas "camara", "pantalla" o "imagen" son vocabulario normal; en devocionales delatan instrucciones visuales.
@@ -1473,8 +1529,11 @@ function videoPlanProblems(plan, destination) {
     if (directions.test(scene.narration)) {
       problems.push(`la narracion de la escena ${index + 1} describe la imagen o la camara; eso va solo en "visual"`);
     }
-    if (wordCount(scene.narration) > 40) problems.push(`la narracion de la escena ${index + 1} es demasiado larga`);
+    if (wordCount(scene.narration) > format.sceneWords[1] + 14) problems.push(`la narracion de la escena ${index + 1} es demasiado larga`);
     if (scene.visual.length < 25) problems.push(`la escena ${index + 1} no tiene una descripcion visual concreta`);
+    if (destination?.id === 'fanspeliculas' && properNamesIn(plan.ideaText || '').some((name) => new RegExp(`\\b${name}\\b`, 'i').test(scene.visual))) {
+      problems.push(`el visual de la escena ${index + 1} nombra a una persona real; describe una escena anonima`);
+    }
   });
   return problems;
 }
@@ -1640,6 +1699,7 @@ async function upgradeVoiceWithElevenLabs(plan, destination, workDir, script, { 
     return null;
   }
   logStep(`voz ElevenLabs: si (${decision.needed} de ${decision.left} caracteres)`);
+  const { minSeconds: minimumNarrationSeconds, maxSeconds: maximumNarrationSeconds } = videoFormatFor(destination.id);
   let charsUsed = 0;
   try {
     let voice = await synthesizeScenesElevenLabs(plan, workDir);
@@ -1805,11 +1865,18 @@ async function synthesizeScenes(plan, destination, workDir, { forceLocal, speed 
 
 async function generateQualifiedVideoPlan({ destination, idea, generationVersion, workDir, forceLocal = false, test = false, forceElevenLabs = false }) {
   const recentScripts = recentVideoScripts(destination.id);
+  const { minSeconds: minimumNarrationSeconds, maxSeconds: maximumNarrationSeconds } = videoFormatFor(destination.id);
   const passage = destination.id === 'religioso' ? await chooseBiblePassage(idea, generationVersion, recentScripts, { forceLocal }) : null;
   if (passage) logStep(`pasaje elegido: ${passage[0]}`);
+  // Farandula y novelas: el guion se apoya solo en noticias reales (SearXNG), nunca en lo que "recuerde" el modelo.
+  const facts = destination.id === 'fanspeliculas' ? await factsForIdea(idea).catch((error) => {
+    logStep(`sin noticias de apoyo (${error.message})`);
+    return [];
+  }) : null;
+  if (facts) logStep(`noticias de apoyo: ${facts.length}`);
   let feedback = [];
   for (let attempt = 1; attempt <= 5; attempt += 1) {
-    const prompt = buildVideoPlanPrompt({ destination, idea, generationVersion, recentScripts, feedback, passage });
+    const prompt = buildVideoPlanPrompt({ destination, idea, generationVersion, recentScripts, feedback, passage, facts });
     assertAllowedText(prompt);
     logStep(`guion intento ${attempt} (${destination.id})`);
     const { value: rawPlan, provider: scriptProvider } = await withAiProvider(
@@ -1819,7 +1886,8 @@ async function generateQualifiedVideoPlan({ destination, idea, generationVersion
       () => requestVideoPlanOpenai(prompt),
     );
     const plan = cleanVideoPlan(rawPlan);
-    const referenceInserted = passage ? ensureBibleReference(plan, passage) : false;
+    plan.ideaText = idea;
+    const referenceInserted = passage ? ensureBibleReference(plan, passage, videoFormatFor(destination.id).passageScene) : false;
     if (referenceInserted) logStep(`cita ${passage[0]} insertada por el codigo`);
     writeJson(path.join(workDir, `plan-attempt-${attempt}.json`), plan);
     const script = plan.scenes.map((scene) => scene.narration).join(' ');
@@ -1879,9 +1947,11 @@ async function generateQualifiedVideoPlan({ destination, idea, generationVersion
       voiceProvider: [...providers].join('+'),
       bibleReference: passage ? passage[0] : null,
       bibleReferenceInserted: referenceInserted,
+      pinnedComment: plan.pinnedComment || '',
+      sources: (facts || []).map((fact) => ({ title: fact.title, url: fact.url, source: fact.source })),
     };
   }
-  const error = new Error('No se obtuvo un guion valido y una locucion de 60 a 95 segundos despues de 5 intentos; no se generaron imagenes.');
+  const error = new Error(`No se obtuvo un guion valido y una locucion de ${minimumNarrationSeconds} a ${maximumNarrationSeconds} segundos despues de 5 intentos; no se generaron imagenes.`);
   error.code = 'SCRIPT_QUALITY_CHECK_FAILED';
   throw error;
 }
@@ -2300,7 +2370,8 @@ async function renderAutomatedVideo({
     forceElevenLabs,
   });
   const { script, scenes, speechDuration, audioPath } = narration;
-  const duration = Math.max(minimumVideoSeconds, Math.ceil((narration.audioDuration + 0.6) * 10) / 10);
+  const videoFormat = videoFormatFor(destination.id);
+  const duration = Math.max(videoFormat.minSeconds, Math.ceil((narration.audioDuration + 0.6) * 10) / 10);
 
   logStep('sincronizando subtitulos');
   let sttWords = [];
@@ -2502,8 +2573,8 @@ ${buildKaraokeEvents(timedWords).join('\n')}
   if (
     videoStream.width !== 1080
     || videoStream.height !== 1920
-    || outputDuration < minimumVideoSeconds
-    || speechDuration < minimumNarrationSeconds
+    || outputDuration < videoFormat.minSeconds
+    || speechDuration < videoFormat.minSeconds
     || trailingSilence > 2
     || outputSize < 500_000
   ) {
@@ -2518,7 +2589,10 @@ ${buildKaraokeEvents(timedWords).join('\n')}
     video_url: test ? null : `${appBaseUrl}/media/video/${outputName}`,
     title,
     hook,
-    description: polishSpanishText(`${idea}\n\n${destination.caption}`),
+    description: polishSpanishText(`${idea}\n\n${destination.caption}`)
+      + (narration.sources?.length ? `\n\nFuentes: ${[...new Set(narration.sources.map((source) => source.source))].slice(0, 4).join(', ')}` : ''),
+    pinned_comment: narration.pinnedComment || null,
+    sources: narration.sources || [],
     script,
     scenes: scenes.map((scene) => ({
       narration: scene.narration,
@@ -2558,6 +2632,7 @@ ${buildKaraokeEvents(timedWords).join('\n')}
     youtubeChannelLabel: destination.youtubeChannelKey ? youtubeChannels[destination.youtubeChannelKey]?.label : null,
     shouldPublishYouTube: Boolean(destination.youtubeChannelKey),
     tiktokEligibleDuration: duration >= 61,
+    video_format: videoFormat.preset,
     quality: {
       width: videoStream.width,
       height: videoStream.height,
@@ -2779,7 +2854,7 @@ function publishedOk(entry) {
 function youtubeTagsFor(destinationId) {
   return destinationId === 'religioso'
     ? ['Fe', 'Dios', 'Oración', 'Devocional', 'Cristianos', 'Shorts']
-    : ['Peliculas', 'Novelas', 'Entretenimiento', 'Shorts'];
+    : ['Farándula', 'Novelas', 'Novelas turcas', 'Telenovelas', 'Farándula dominicana', 'Shorts'];
 }
 
 function cleanPublishOptions(options = {}) {
@@ -2836,7 +2911,9 @@ async function publishGeneratedVideo(command, options = {}) {
 
   const facebookPage = facebookPageFor(video.destinationId);
   // Semana programada: el Reel ya quedo programado en Meta al aprobarlo.
-  const facebook = video.scheduled_facebook?.ok
+  const facebook = video.compilation
+    ? { skipped: true, reason: 'El compilado semanal dura mas de 90 s; no es un Reel.' }
+    : video.scheduled_facebook?.ok
     ? video.scheduled_facebook
     : await publishFacebookReel({
       pageId: facebookPage?.pageId,
@@ -2855,7 +2932,7 @@ async function publishGeneratedVideo(command, options = {}) {
         title: video.title,
         description: video.description,
         privacyStatus: overrides.privacyStatus || 'public',
-        tags: overrides.tags || youtubeTagsFor(video.destinationId),
+        tags: overrides.tags || youtubeTagsFor(video.destinationId).filter((tag) => !video.compilation || tag !== 'Shorts'),
         channelKey: video.youtubeChannelKey || defaultYouTubeChannelKey,
       });
     } catch (error) {
@@ -2894,7 +2971,9 @@ async function publishGeneratedVideo(command, options = {}) {
     };
   }
 
-  const tiktok = video.scheduled_tiktok?.ok ? video.scheduled_tiktok : await sendGeneratedVideoToTikTok(video);
+  const tiktok = video.compilation
+    ? { skipped: true, reason: 'El compilado semanal es largo; solo va a YouTube.' }
+    : video.scheduled_tiktok?.ok ? video.scheduled_tiktok : await sendGeneratedVideoToTikTok(video);
   const published = {
     mode: 'published',
     fileName: video.fileName,
@@ -2929,6 +3008,16 @@ async function publishGeneratedVideo(command, options = {}) {
     publish_result: { facebook, youtube, tiktok },
     last_publish_error: null,
   });
+
+  // Aporte humano: el comentario fijado lo pega el usuario (la API no permite fijar comentarios).
+  if (youtube?.ok && video.pinned_comment) {
+    await notifyTelegram([
+      `💬 <b>Comentario para fijar</b> en ${escapeHtml(video.title || '')}`,
+      youtube.url ? youtube.url : '',
+      `<pre>${escapeHtml(video.pinned_comment)}</pre>`,
+      'Pégalo como comentario del canal, fíjalo (⋮ → Fijar) y responde a los primeros comentarios del día.',
+    ].filter(Boolean).join('\n')).catch(() => {});
+  }
 
   return {
     ok: true,
@@ -3468,29 +3557,29 @@ const weeklyTopicBanks = {
     'Por qué recordamos mejor una historia que una lista',
     'La evolución de los cargadores de teléfono',
   ],
+  // Respaldo si fallan las noticias: obras muy conocidas (dominicanas, mexicanas y turcas), sin vida privada de nadie.
   fanspeliculas: [
-    'Tres historias para maratonear: película, serie y novela',
-    'Por qué algunas escenas de villanos se vuelven inolvidables',
-    'Películas para quienes disfrutan los giros inesperados',
-    'El tipo de personaje que siempre divide a los fans',
-    'Cómo una buena banda sonora cambia una escena',
-    'Finales de novelas que todavía generan debate',
-    'Dramas familiares para comentar después de verlos',
-    'Cuando una historia romántica funciona sin exagerar',
-    'La diferencia entre suspenso barato y tensión bien construida',
-    'Historias donde un secreto familiar mueve toda la trama',
-    'Por qué algunos protagonistas imperfectos conectan más',
-    'Una recomendación para fans de traición y redención',
-    'Historias donde el personaje secundario roba la atención',
-    'Cómo reconocer un giro narrativo bien preparado',
-    'Películas que cuentan mucho mediante el silencio',
-    'Novelas donde la rivalidad familiar sostiene el conflicto',
-    'Por qué una despedida puede definir toda una historia',
-    'Historias de justicia que mantienen la tensión',
-    'Cómo cambia una escena cuando conocemos el secreto',
-    'Personajes que empiezan como rivales y terminan aliados',
-    'Recomendaciones para fans de misterios sin violencia gráfica',
-  ],
+    'Por qué Fatmagül sigue enganchando a los fans latinos',
+    'El secreto familiar que hizo inolvidable a Kara Sevda',
+    'Por qué las novelas turcas conquistaron Latinoamérica',
+    'Lo que hizo de Rubí la villana más recordada',
+    'Por qué Teresa sigue siendo la ambiciosa favorita',
+    'La rivalidad familiar que sostuvo a Hercai',
+    'Por qué María la del Barrio sigue siendo un clásico',
+    'La venganza que hizo famosa a Ezel',
+    'Cuando la suegra es la verdadera villana de la novela',
+    'Por qué los finales de novela turca hacen llorar',
+    'Las novelas mexicanas que todos vimos en familia',
+    'Por qué El Sultán convirtió la historia en telenovela',
+    'Lo que las novelas turcas hacen distinto en el romance',
+    'Por qué Café con aroma de mujer volvió a enamorar',
+    'La pareja imposible que sostuvo a Erkenci Kus',
+    'Por qué los villanos de Televisa eran tan odiados',
+    'Novelas donde el amor prohibido mueve toda la trama',
+    'Por qué Madre fue la novela turca que más lágrimas sacó',
+    'La fórmula de la venganza en las novelas mexicanas',
+    'Por qué las abuelas siguen viendo novelas de los noventa',
+    ],
 };
 
 // --- Ideas con IA local: solo para los destinos con video. Se generan con un dia de anticipacion,
@@ -3498,11 +3587,11 @@ const weeklyTopicBanks = {
 const aiIdeaChannels = {
   religioso: {
     count: 6,
-    description: 'Vida con Dios: canal cristiano de reflexiones breves (60-90 segundos) para personas que buscan fe, esperanza y paz en su vida diaria. Tono pastoral, cercano y practico; cada video desarrolla una sola idea con apoyo de un pasaje biblico.',
+    description: 'Vida con Dios: canal cristiano de reflexiones breves (35-50 segundos) para personas que buscan fe, esperanza y paz en su vida diaria. Tono pastoral, cercano y practico; cada video desarrolla una sola idea con apoyo de un pasaje biblico.',
   },
   fanspeliculas: {
     count: 3,
-    description: 'Fans Peliculas y Novelas: videos cortos de recomendaciones, curiosidades y analisis de peliculas, series y telenovelas para fans latinos. Tono entretenido y cercano; sin spoilers graves ni violencia grafica.',
+    description: 'Fans Peliculas y Novelas: noticias y comentario de farandula dominicana y de las telenovelas y series del momento (dominicanas, mexicanas y turcas) para fans latinos. Tono entretenido, cercano y respetuoso; siempre basado en noticias reales.',
   },
 };
 let aiIdeasRunning = false;
@@ -3530,8 +3619,304 @@ async function requestIdeasLocal(prompt) {
   return JSON.parse(payload.message?.content || '{}').ideas || [];
 }
 
-async function generateAiIdeas(destinationId, dateKey) {
-  const { count, description } = aiIdeaChannels[destinationId];
+// ----- Crecimiento: rendimiento real de YouTube, noticias de farandula y temas que replican lo que funciono -----
+const performancePath = path.join(dataDir, 'performance.json');
+const newsCachePath = path.join(dataDir, 'news-cache.json');
+const ideaContextPath = path.join(dataDir, 'idea-context.json');
+const searxngUrl = (process.env.SEARXNG_URL || 'http://searxng:8080').replace(/\/+$/, '');
+const destinationChannelKeys = { religioso: 'vida_con_dios', fanspeliculas: 'fans_peliculas_novelas' };
+// Busquedas por tipo: la mayoria de los temas salen de novelas (turcas, mexicanas, dominicanas) y el resto de farandula RD.
+const entertainmentQueries = [
+  ['novela', 'novela turca'],
+  ['novela', 'novela turca capítulo'],
+  ['novela', 'Las Estrellas telenovela'],
+  ['novela', 'telenovela Televisa'],
+  ['novela', 'telenovela mexicana'],
+  ['novela', 'Telemundo telenovela'],
+  ['novela', 'telenovela dominicana'],
+  ['farandula', 'farándula dominicana'],
+  ['farandula', 'Alofoke Santiago Matías'],
+  ['farandula', 'artistas dominicanos farándula'],
+];
+// Noticias que no se tocan: tragedias, delitos, salud, cuerpo o vida sexual de personas reales.
+const sensitiveNewsPattern = /hacen el amor|sexo|sexual|er[oó]tic|asesin|muer|falleci|arrest|apres|agred|agresi|encarcel|captur|detenid|acusad|c[aá]rcel|prisi[oó]n|\bfbi\b|tiroteo|disparo|accidente|desnud|de m[aá]s frente|vientre|embaraz|hospital|c[aá]ncer|enfermedad|demanda|polic[ií]a|deportad|violencia|abuso|droga|sexual|infidel|golpe/i;
+// Solo novelas turcas, mexicanas o dominicanas y farandula de RD (fuera series espanolas, italianas, Hollywood).
+const novelaScopePattern = /turc|estambul|mexican|televisa|las ?estrellas|telemundo|univisi|\bvix\b|dominican|yaman|k[iı]van[cç]|tvnotas/i;
+const farandulaScopePattern = /dominican|\bRD\b|alofoke|santo domingo|santiago de los caballeros/i;
+const dominicanSources = /\.do$|diariolibre|listindiario|remolacha|deultimominuto|elnuevodiario|n digital|cdn\.com\.do|z101|elcaribe/i;
+function newsInScope(item) {
+  const text = `${item.title} ${item.snippet} ${item.source}`;
+  if (sensitiveNewsPattern.test(`${item.title} ${item.snippet}`)) return false;
+  if (/\.br$/.test(item.source) || /\b(n[aã]o|tamb[eé]m|dezembro|quarta|pr[oó]ximo cap[ií]tulo da|resumo)\b/i.test(text)) return false;
+  return item.kind === 'novela' ? novelaScopePattern.test(text) : (farandulaScopePattern.test(text) || dominicanSources.test(item.source));
+}
+
+// Los ganadores de antes del cambio a farandula y novelas no se replican (eran otro tipo de video).
+const replicaSince = { fanspeliculas: '2026-12-02' };
+
+// Nombres propios del texto (palabras en mayuscula que no van al inicio), para que no aparezcan en las imagenes.
+function properNamesIn(text) {
+  const stop = new Set(['Por', 'Qué', 'Cómo', 'Cuándo', 'Dónde', 'Quién', 'Lo', 'La', 'El', 'Los', 'Las', 'Un', 'Una', 'Si', 'Así', 'Esto', 'Este', 'Esta', 'Netflix', 'Dios']);
+  return [...new Set(String(text).split(/\s+/).slice(1)
+    .map((word) => word.replace(/[^\p{L}]/gu, ''))
+    .filter((word) => word.length > 2 && /^\p{Lu}/u.test(word) && !stop.has(word)))];
+}
+
+async function searxngSearch(query, { timeRange = 'week', categories = 'news' } = {}) {
+  const params = new URLSearchParams({ q: query, format: 'json', categories, language: 'es', ...(timeRange ? { time_range: timeRange } : {}) });
+  const response = await fetch(`${searxngUrl}/search?${params}`, { signal: AbortSignal.timeout(25_000) });
+  if (!response.ok) throw new Error(`SearXNG HTTP ${response.status}`);
+  const payload = await response.json();
+  return (payload.results || []).map((item) => {
+    let source = '';
+    try { source = new URL(item.url).hostname.replace(/^www\./, ''); } catch {}
+    return {
+      title: String(item.title || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+      snippet: String(item.content || '').replace(/\s+/g, ' ').trim().slice(0, 320),
+      url: item.url,
+      source,
+      date: String(item.publishedDate || '').slice(0, 10) || null,
+    };
+  }).filter((item) => item.title && item.url && item.snippet.length > 40);
+}
+
+// Noticias de la semana para el canal de farandula y novelas (cache de 6 h).
+async function entertainmentNews({ force = false } = {}) {
+  const cached = readJson(newsCachePath, null);
+  if (!force && cached && Date.now() - Date.parse(cached.fetched_at) < 6 * 3600_000 && cached.items?.length) return cached.items.filter(newsInScope);
+  const seen = new Set();
+  const items = [];
+  for (const [kind, query] of entertainmentQueries) {
+    try {
+      for (const item of (await searxngSearch(query)).slice(0, 6)) {
+        const key = normalizeContentKey(item.title).slice(0, 60);
+        if (seen.has(item.url) || seen.has(key)) continue;
+        if (!newsInScope({ ...item, kind })) continue;
+        seen.add(item.url);
+        seen.add(key);
+        items.push({ ...item, query, kind });
+      }
+    } catch (error) {
+      console.warn(`[noticias] ${query}: ${error.message}`);
+    }
+  }
+  if (items.length) writeJson(newsCachePath, { fetched_at: new Date().toISOString(), items });
+  return items.length ? items : (cached?.items || []).filter(newsInScope);
+}
+
+function rememberIdeaContext(idea, context) {
+  const stored = readJson(ideaContextPath, {});
+  stored[normalizeContentKey(idea)] = { ...context, saved_at: new Date().toISOString() };
+  const cutoff = Date.now() - 60 * 86_400_000;
+  for (const [key, value] of Object.entries(stored)) if (Date.parse(value.saved_at || 0) < cutoff) delete stored[key];
+  writeJson(ideaContextPath, stored);
+}
+
+// Hechos para el guion: las noticias guardadas al elegir el tema o, si no hay, una busqueda del tema.
+async function factsForIdea(idea) {
+  const saved = readJson(ideaContextPath, {})[normalizeContentKey(idea)]?.sources || [];
+  if (saved.length >= 3) return saved.slice(0, 5);
+  // Pocas noticias guardadas: se completan con una busqueda del tema (mas hechos = menos relleno inventado).
+  let results = [...saved, ...await searxngSearch(idea, { timeRange: 'month' }).catch(() => [])];
+  if (results.length < 2) results = results.concat(await searxngSearch(idea, { timeRange: null, categories: 'general' }).catch(() => []));
+  // Contexto de la obra (trama, personajes) para que el guion no repita el mismo dato en todas las escenas.
+  const names = properNamesIn(idea).slice(0, 5).join(' ');
+  if (names) {
+    const background = await searxngSearch(`${names} telenovela trama`, { timeRange: null, categories: 'general' }).catch(() => []);
+    results = results.concat(background.slice(0, 4).map((item) => ({ ...item, background: true })));
+  }
+  const words = significantTopicWords(idea);
+  return results
+    // Las tramas de ficcion hablan de muertes o venganzas; el filtro de temas delicados es para personas reales.
+    .filter((item) => item.background || !sensitiveNewsPattern.test(`${item.title} ${item.snippet}`))
+    .filter((item, index, all) => all.findIndex((other) => other.url === item.url) === index)
+    .filter((item) => {
+      const text = normalizeContentKey(`${item.title} ${item.snippet}`);
+      const nameHits = properNamesIn(idea).filter((name) => text.includes(normalizeContentKey(name))).length;
+      return nameHits >= 2 || words.filter((word) => text.includes(word.slice(0, Math.max(4, word.length - 2)))).length >= Math.min(2, words.length);
+    })
+    .slice(0, 6);
+}
+
+// Rendimiento real de cada canal en YouTube (cache de 6 h): mejores y peores de las ultimas 2 semanas.
+async function channelPerformance(destinationId, { force = false } = {}) {
+  const cache = readJson(performancePath, {});
+  const cached = cache[destinationId];
+  if (!force && cached && Date.now() - Date.parse(cached.updated_at) < 6 * 3600_000) return cached;
+  const channelKey = destinationChannelKeys[destinationId];
+  const tokenFile = youtubeTokenPathForChannel(channelKey);
+  const { access_token: accessToken } = await refreshAccessToken(readJson(tokenFile), tokenFile);
+  const channel = (await googleGet('https://www.googleapis.com/youtube/v3/channels?part=statistics,contentDetails&mine=true', accessToken)).items?.[0];
+  if (!channel) throw new Error('No se encontro el canal de YouTube.');
+  const ids = [];
+  let pageToken = '';
+  do {
+    const page = await googleGet(`https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${channel.contentDetails.relatedPlaylists.uploads}${pageToken ? `&pageToken=${pageToken}` : ''}`, accessToken);
+    ids.push(...(page.items || []).map((item) => item.contentDetails.videoId));
+    pageToken = page.nextPageToken;
+  } while (pageToken && ids.length < 300);
+  const videos = [];
+  for (let index = 0; index < ids.length; index += 50) {
+    const batch = await googleGet(`https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,status&id=${ids.slice(index, index + 50).join(',')}`, accessToken);
+    for (const video of batch.items || []) {
+      if (video.status?.privacyStatus !== 'public') continue;
+      videos.push({
+        id: video.id,
+        title: video.snippet?.title || '',
+        published: video.snippet?.publishedAt,
+        views: Number(video.statistics?.viewCount || 0),
+        likes: Number(video.statistics?.likeCount || 0),
+        comments: Number(video.statistics?.commentCount || 0),
+      });
+    }
+  }
+  // Ventana: publicados hace 36 h a 14 dias (los mas nuevos aun no tienen vistas suficientes).
+  const now = Date.now();
+  let recent = videos.filter((video) => now - Date.parse(video.published) >= 36 * 3600_000 && now - Date.parse(video.published) <= 14 * 86_400_000);
+  if (recent.length < 6) recent = videos.filter((video) => now - Date.parse(video.published) >= 36 * 3600_000 && now - Date.parse(video.published) <= 30 * 86_400_000);
+  const retention = {};
+  if (recent.length) {
+    try {
+      const params = new URLSearchParams({
+        ids: 'channel==MINE',
+        startDate: dateDaysAgo(30),
+        endDate: dateDaysAgo(0),
+        metrics: 'views,averageViewPercentage,subscribersGained',
+        dimensions: 'video',
+        filters: `video==${recent.map((video) => video.id).join(',')}`,
+        maxResults: '200',
+        sort: '-views',
+      });
+      for (const row of (await googleGet(`https://youtubeanalytics.googleapis.com/v2/reports?${params}`, accessToken)).rows || []) {
+        retention[row[0]] = { viewPercentage: Math.round(row[2]), subscribersGained: row[3] };
+      }
+    } catch (error) {
+      console.warn(`[rendimiento] ${destinationId}: sin retencion (${error.message})`);
+    }
+  }
+  const ranked = recent
+    .map((video) => ({ ...video, ...(retention[video.id] || {}) }))
+    .sort((a, b) => b.views - a.views);
+  let weekly = null;
+  try {
+    const params = new URLSearchParams({ ids: 'channel==MINE', startDate: dateDaysAgo(7), endDate: dateDaysAgo(1), metrics: 'views,subscribersGained,subscribersLost' });
+    const row = (await googleGet(`https://youtubeanalytics.googleapis.com/v2/reports?${params}`, accessToken)).rows?.[0];
+    if (row) weekly = { views: row[0], subscribersGained: row[1], subscribersLost: row[2] };
+  } catch {}
+  const result = {
+    updated_at: new Date().toISOString(),
+    destinationId,
+    subscribers: Number(channel.statistics?.subscriberCount || 0),
+    totalViews: Number(channel.statistics?.viewCount || 0),
+    weekly,
+    window: ranked.length,
+    medianViews: ranked.length ? ranked.map((video) => video.views).sort((a, b) => a - b)[Math.floor(ranked.length / 2)] : 0,
+    top: ranked.slice(0, 5),
+    bottom: ranked.slice(-4).reverse(),
+    allTimeTop: [...videos].sort((a, b) => b.views - a.views).slice(0, 5),
+  };
+  writeJson(performancePath, { ...readJson(performancePath, {}), [destinationId]: result });
+  return result;
+}
+
+// Titulos: sin relleno ("hoy", "diaria"), sin cortes y con largo de titulo de Short.
+function titleProblem(title) {
+  const words = title.split(/\s+/);
+  const last = normalizeContentKey(words[words.length - 1] || '');
+  if (title.length < 18 || title.length > 80) return 'largo';
+  if (/\b(hoy( mismo)?|diaria|diario|ahora mismo)$/i.test(title)) return 'relleno al final';
+  if (['de', 'la', 'el', 'en', 'y', 'que', 'a', 'con', 'por', 'para', 'los', 'las', 'del', 'un', 'una', 'su', 'tu', 'al', 'o'].includes(last)) return 'cortado';
+  if (/^(descubre|titulo|tema)\b/i.test(title)) return 'formula';
+  return null;
+}
+
+function cleanIdeaTitle(raw) {
+  return polishSpanishText(String(raw || '').replace(/^[\s\-*\d.)]+/, '').replace(/^(t[ií]tulo|tema)\s*:\s*/i, '').replace(/["“”#*]/g, '').replace(/\s+/g, ' ').trim())
+    .replace(/[.]+$/, '')
+    .replace(/^Por que\b/, 'Por qué').replace(/^Como\b/, 'Cómo').replace(/^Que\b/, 'Qué').replace(/^Cual(es)?\b/, (word) => word.replace('Cual', 'Cuál'));
+}
+
+// Segunda pasada (IA local, gratis): corrige la redaccion de cada titulo o lo descarta (null) si no tiene arreglo.
+async function reviewTitlesLocal(titles) {
+  if (!titles.length) return titles;
+  const response = await fetch(`${ollamaBaseUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: ollamaScriptModel,
+      messages: [{
+        role: 'user',
+        content: [
+          'Eres corrector de estilo de titulos de YouTube en espanol latino. Para cada titulo devuelve la version corregida:',
+          'gramatica y concordancia correctas, tildes, natural como lo diria una persona, entre 5 y 11 palabras, sin cambiar el sentido ni los nombres propios ni agregar datos.',
+          'Si el titulo es correcto, devuelvelo igual. Si no tiene sentido, devuelve una cadena vacia.',
+          ...titles.map((title, index) => `${index + 1}. ${title}`),
+        ].join('\n'),
+      }],
+      format: { type: 'object', properties: { titles: { type: 'array', items: { type: 'string' } } }, required: ['titles'] },
+      think: false,
+      stream: false,
+      keep_alive: 0,
+      options: { temperature: 0.2, num_predict: 1500, num_ctx: 4096 },
+    }),
+    signal: AbortSignal.timeout(4 * 60 * 1000),
+  });
+  const payload = await response.json().catch(() => ({}));
+  const fixed = JSON.parse(payload.message?.content || '{}').titles || [];
+  if (fixed.length !== titles.length) throw new Error('la revision no devolvio todos los titulos');
+  // El corrector no puede volver afirmacion lo que la noticia dice como posibilidad o pregunta.
+  const hedge = /podr[ií]a|habr[ií]a|ser[ií]a|\?|rumor|posible|quiz[aá]s|tal vez/i;
+  return fixed.map((title, index) => {
+    if (!String(title || '').trim()) return null;
+    const clean = cleanIdeaTitle(title);
+    if (hedge.test(titles[index]) && !hedge.test(clean)) return titles[index];
+    const before = significantTopicWords(titles[index]);
+    const kept = before.filter((word) => normalizeContentKey(clean).includes(word.slice(0, Math.max(4, word.length - 2)))).length;
+    return before.length && kept / before.length < 0.6 ? titles[index] : clean;
+  });
+}
+
+async function requestStructuredIdeasLocal(prompt) {
+  const response = await fetch(`${ollamaBaseUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: ollamaScriptModel,
+      messages: [
+        { role: 'system', content: 'Eres un estratega de contenido para videos cortos en espanol latino. Respondes solo con JSON valido.' },
+        { role: 'user', content: prompt },
+      ],
+      format: {
+        type: 'object',
+        properties: {
+          ideas: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { title: { type: 'string' }, kind: { type: 'string', enum: ['replica', 'nueva'] }, based_on: { type: 'integer' }, news: { type: 'array', items: { type: 'integer' } } },
+              required: ['title', 'kind', 'based_on', 'news'],
+            },
+          },
+        },
+        required: ['ideas'],
+      },
+      think: false,
+      stream: false,
+      keep_alive: 0,
+      options: { temperature: 0.85, num_predict: 2200, num_ctx: 8192 },
+    }),
+    signal: AbortSignal.timeout(6 * 60 * 1000),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`Ollama respondio HTTP ${response.status}: ${payload.error || ''}`);
+  return JSON.parse(payload.message?.content || '{}').ideas || [];
+}
+
+// Elige los temas: la mitad replica (con titulo y angulo nuevos) lo que mejor funciono en las
+// ultimas 2 semanas; la otra mitad son temas nuevos (en farandula, sacados de noticias reales de la semana).
+async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}) {
+  const { count: defaultCount, description } = aiIdeaChannels[destinationId];
+  const count = requested || defaultCount;
   const bank = weeklyTopicBanks[destinationId];
   const stored = readJson(aiIdeasPath, {});
   const since = Date.parse(dateKey) - 30 * 86_400_000;
@@ -3539,37 +3924,90 @@ async function generateAiIdeas(destinationId, dateKey) {
     .filter((item) => item.destinationId === destinationId && Date.parse(item.created_at || item.generated_at || '') >= since)
     .map((item) => item.idea || item.title)
     .concat(Object.entries(stored).filter(([day]) => day !== dateKey && Date.parse(day) >= since).flatMap(([, day]) => day[destinationId] || []));
-  const examples = [...bank].sort(() => Math.random() - 0.5).slice(0, 8);
-  const avoid = new Set([...recentTitles, ...examples].map(normalizeContentKey));
-  // Parecida = comparte la mayoria de sus palabras clave con un ejemplo o un tema reciente.
+  const avoid = new Set(recentTitles.map(normalizeContentKey));
   const seenWords = [...recentTitles, ...bank].map(significantTopicWords).filter((words) => words.length);
-  const tooSimilar = (idea) => {
+  const overlap = (idea, list) => {
     const words = significantTopicWords(idea);
-    return seenWords.some((other) => {
+    return list.reduce((best, other) => {
       const shared = words.filter((word) => other.includes(word)).length;
-      return shared >= 2 && shared / Math.min(words.length, other.length) >= 0.6;
-    });
+      return Math.max(best, shared / Math.max(1, Math.min(words.length, other.length)));
+    }, 0);
   };
+
+  let performance = null;
+  try {
+    performance = await channelPerformance(destinationId);
+  } catch (error) {
+    console.warn(`[ideas] ${destinationId}: sin datos de rendimiento (${error.message})`);
+  }
+  const winners = (performance?.top || [])
+    .filter((video) => video.views >= Math.max(20, (performance.medianViews || 0) * 1.3))
+    .filter((video) => !replicaSince[destinationId] || String(video.published).slice(0, 10) >= replicaSince[destinationId])
+    .slice(0, 4);
+  const losers = (performance?.bottom || []).slice(0, 4);
+  const news = destinationId === 'fanspeliculas' ? (await entertainmentNews().catch(() => [])).slice(0, 30) : [];
+  const replicaCount = winners.length ? Math.ceil(count / 2) : 0;
+
   const prompt = [
     `Canal: ${description}`,
-    `Propon ${count + 4} temas NUEVOS para videos de hoy. Cada tema es una frase corta (entre 4 y 12 palabras), concreta y con un angulo claro, como un titulo atractivo.`,
-    'Varia el tipo de tema: emociones, situaciones cotidianas, preguntas que la gente se hace, consejos practicos.',
-    'Sin numeracion, sin comillas, sin emojis, sin hashtags y sin dos puntos al inicio.',
-    'Escribe con ortografia perfecta y todas las tildes (por ejemplo: Por qué, Cómo, Qué, música, película). Cada tema sera el titulo publico del video.',
-    `Ejemplos del estilo (NO los copies ni los reformules; inventa temas distintos):\n- ${examples.join('\n- ')}`,
-    recentTitles.length ? `Temas ya usados en los ultimos 30 dias (no los repitas ni hagas variaciones obvias):\n- ${[...new Set(recentTitles)].slice(-40).join('\n- ')}` : '',
+    `Propon ${count + 5} temas para los proximos videos. Cada tema es el TITULO publico del video: entre 5 y 11 palabras, concreto, que nombre una situacion, emocion o historia especifica.`,
+    winners.length ? `Videos que MEJOR funcionaron en las ultimas 2 semanas (numerados):\n${winners.map((video, index) => `${index + 1}. "${video.title}" (${video.views} vistas${video.viewPercentage ? `, ${video.viewPercentage}% visto` : ''})`).join('\n')}` : '',
+    replicaCount ? `${replicaCount} de los temas deben ser "replica": el MISMO tema o dolor de uno de esos videos ganadores, con un titulo totalmente distinto y un angulo nuevo (otra situacion, otra pregunta, otro momento). En "based_on" pon el numero del ganador.` : '',
+    destinationId === 'fanspeliculas'
+      ? 'Enfoque del canal: telenovelas del momento (turcas, mexicanas y dominicanas) y farandula dominicana. Unos dos tercios de los temas deben ser de NOVELAS y el resto de FARANDULA. Descarta noticias de otros temas (series espanolas, cine de Hollywood, deportes, politica, musica internacional).'
+      : '',
+    news.length ? `Noticias reales de esta semana (numeradas). Los temas "nueva" de este canal DEBEN salir de estas noticias; en "news" pon los numeros de las noticias que usa (1 a 3):\n${news.map((item, index) => `${index + 1}. [${item.kind === 'novela' ? 'NOVELA' : 'FARANDULA'}] ${item.title} — ${item.snippet.slice(0, 160)} (${item.source})`).join('\n')}` : '',
+    news.length ? 'Elige las noticias con mas interes para fans latinos (capitulos que dan de que hablar, estrenos, finales, rating, regresos, realities). Cada tema trata UNA sola noticia y su titulo es FIEL a ella: no mezcles ganchos de otros videos con personas reales, no insinues romances, peleas ni escandalos que la noticia no afirma, y nada sobre el cuerpo, la salud o la vida sexual de nadie.' : '',
+    `Los demas temas son "nueva" (based_on = 0).`,
+    losers.length ? `Estos funcionaron MAL; evita su estilo de titulo:\n- ${losers.map((video) => `"${video.title}" (${video.views} vistas)`).join('\n- ')}` : '',
+    'Estilo de titulo que funciona: nombra el dolor o la situacion concreta ("Cuando Dios parece estar en silencio", "La esperanza cuando el diagnóstico asusta"). NO termines con "hoy", "hoy mismo" ni "diaria"; no empieces con "Descubre"; sin dos puntos, numeracion, comillas, emojis ni hashtags.',
+    'Escribe con ortografia perfecta y todas las tildes (Por qué, Cómo, Qué, música, película).',
+    recentTitles.length ? `Titulos ya usados en los ultimos 30 dias (no los repitas tal cual):\n- ${[...new Set(recentTitles)].slice(-40).join('\n- ')}` : '',
   ].filter(Boolean).join('\n\n');
-  const ideas = [];
-  for (const raw of await requestIdeasLocal(prompt)) {
-    const idea = polishSpanishText(String(raw || '').replace(/^[\s\-*\d.)]+/, '').replace(/["“”#*]/g, '').replace(/\s+/g, ' ').trim())
-      .replace(/[.]+$/, '')
-      .replace(/^Por que\b/, 'Por qué').replace(/^Como\b/, 'Cómo').replace(/^Que\b/, 'Qué').replace(/^Cual(es)?\b/, (word) => word.replace('Cual', 'Cuál'));
+
+  const accepted = [];
+  for (let round = 1; round <= 2 && accepted.length < count; round += 1) {
+  const rawIdeas = await requestStructuredIdeasLocal(prompt);
+  const reviewed = await reviewTitlesLocal(rawIdeas.map((raw) => cleanIdeaTitle(raw?.title))).catch(() => null);
+  const debug = (idea, reason) => { if (process.env.IDEAS_DEBUG) console.log(`[ideas-debug] ${reason}: ${idea}`); };
+  if (process.env.IDEAS_DEBUG) console.log(`[ideas-debug] crudas ${rawIdeas.length}, revisadas ${reviewed ? 'si' : 'no'}`, JSON.stringify(rawIdeas).slice(0, 1500));
+  for (const [rawIndex, raw] of rawIdeas.entries()) {
+    const idea = reviewed ? reviewed[rawIndex] : cleanIdeaTitle(raw?.title);
+    debug(idea, `candidata (${raw?.kind}, news ${JSON.stringify(raw?.news)})`);
+    if (sensitiveNewsPattern.test(idea || '')) continue;
     const key = normalizeContentKey(idea);
-    if (idea.length < 15 || idea.length > 90 || avoid.has(key) || tooSimilar(idea) || ideas.some((item) => normalizeContentKey(item) === key)) continue;
+    if (!idea || titleProblem(idea) || avoid.has(key) || accepted.some((item) => normalizeContentKey(item.idea) === key)) { debug(idea, `descartada titulo/repetida (${idea ? titleProblem(idea) : 'vacia'})`); continue; }
     try { assertAllowedText(idea); } catch { continue; }
-    ideas.push(idea);
-    if (ideas.length === count) break;
+    const winner = raw.kind === 'replica' ? winners[Number(raw.based_on) - 1] : null;
+    // Una replica puede compartir tema con su ganador, pero no ser casi el mismo titulo.
+    if (winner ? overlap(idea, [significantTopicWords(winner.title)]) >= 0.75 : overlap(idea, seenWords) >= 0.6) continue;
+    const sources = (Array.isArray(raw.news) ? raw.news : []).map((number) => news[Number(number) - 1]).filter(Boolean).slice(0, 3);
+    if (destinationId === 'fanspeliculas' && !winner && news.length && !sources.length) { debug(idea, 'descartada sin noticia'); continue; }
+    accepted.push({ idea, kind: winner ? 'replica' : 'nueva', basedOn: winner ? { id: winner.id, title: winner.title, views: winner.views } : null, sources });
   }
+  }
+  // Primero las replicas que pide la proporcion, luego las nuevas.
+  const replicas = accepted.filter((item) => item.kind === 'replica').slice(0, replicaCount);
+  let fresh = accepted.filter((item) => item.kind !== 'replica');
+  if (destinationId === 'fanspeliculas') {
+    // Dos tercios novelas, un tercio farandula (si hay noticias de ambos tipos), intercalados.
+    const novelas = fresh.filter((item) => item.sources.some((source) => source.kind === 'novela'));
+    const farandula = fresh.filter((item) => !novelas.includes(item)).slice(0, Math.max(1, Math.floor(count / 3)));
+    fresh = [];
+    while (novelas.length || farandula.length) {
+      if (novelas.length) fresh.push(novelas.shift());
+      if (novelas.length) fresh.push(novelas.shift());
+      if (farandula.length) fresh.push(farandula.shift());
+    }
+  }
+  const chosen = [];
+  for (let index = 0; chosen.length < count && (index < replicas.length || index < fresh.length); index += 1) {
+    if (replicas[index]) chosen.push(replicas[index]);
+    if (fresh[index] && chosen.length < count) chosen.push(fresh[index]);
+  }
+  for (const item of chosen) rememberIdeaContext(item.idea, { destinationId, kind: item.kind, basedOn: item.basedOn, sources: item.sources.map(({ title, snippet, url, source, date, kind }) => ({ title, snippet, url, source, date, kind })) });
+  const ideas = chosen.map((item) => item.idea);
+  console.log(`[ideas] ${destinationId}: ${replicas.length} replicas de ganadores, ${fresh.length} nuevas${news.length ? ` (${news.length} noticias)` : ''}`);
   // Si el modelo dio pocas ideas validas, se completa con las listas fijas que no se usaron hace poco.
   for (const item of bank) {
     if (ideas.length >= count) break;
@@ -3617,7 +4055,7 @@ function buildMultiplatformPlan(referenceDate = new Date()) {
       platforms: ['Facebook imagen+caption', 'Facebook Reels', 'YouTube Shorts', 'TikTok manual MP4'],
       niche: 'religioso',
       ideas: pickDailyIdeas('religioso', weeklyTopicBanks.religioso, 6, planDate),
-      format: 'Facebook: imagen + caption o Reel. Video 60-90s para Facebook Reels, YouTube Shorts y TikTok manual de Vida con Dios.',
+      format: 'Facebook: imagen + caption o Reel. Video 35-50s para Facebook Reels, YouTube Shorts y TikTok manual de Vida con Dios.',
       caption: 'Un recordatorio breve para volver a la fe con calma. #Fe #Dios #Oracion #Devocional #Cristianos',
       growth_goal: 'Construir una audiencia constante con contenido original y útil.',
       youtubeChannelKey: 'vida_con_dios',
@@ -3666,10 +4104,10 @@ function buildMultiplatformPlan(referenceDate = new Date()) {
       id: 'fanspeliculas',
       destination: 'Fans Peliculas y Novelas',
       platforms: ['YouTube Shorts'],
-      niche: 'peliculas, novelas, entretenimiento y recomendaciones',
+      niche: 'farandula dominicana y telenovelas dominicanas, mexicanas y turcas',
       ideas: pickDailyIdeas('fanspeliculas', weeklyTopicBanks.fanspeliculas, 3, planDate),
-      format: 'Video vertical 60-90 segundos, sin spoilers fuertes, comentario/recomendacion original.',
-      caption: 'Para fans de peliculas y novelas. #Peliculas #Novelas #Entretenimiento #Recomendaciones #Shorts',
+      format: 'Video vertical 40-58 segundos de farandula y novelas (dominicanas, mexicanas y turcas), basado en noticias reales con opinion propia.',
+      caption: 'Farándula y novelas del momento. #Farandula #Novelas #NovelasTurcas #Telenovelas #Shorts',
       growth_goal: 'Medir la retención y respuesta de la audiencia por tema.',
       youtubeChannelKey: 'fans_peliculas_novelas',
     },
@@ -4581,6 +5019,32 @@ async function weekIdeaFor(item) {
   return idea;
 }
 
+// Al empezar la semana se eligen todos los temas de una vez, con el rendimiento real de las 2 semanas anteriores.
+async function planWeekIdeas() {
+  const pending = (readWeekPlan()?.items || []).filter((item) => item.status === 'queued' && !item.idea);
+  for (const destinationId of weekDestinations) {
+    const items = pending.filter((item) => item.destinationId === destinationId).sort((a, b) => a.date.localeCompare(b.date));
+    if (!items.length) continue;
+    try {
+      const used = new Set([
+        ...recentContentKeys(destinationId, 30),
+        ...readWeekPlan().items.filter((other) => other.idea).map((other) => normalizeContentKey(other.idea)),
+      ]);
+      const ideas = (await generateAiIdeas(destinationId, items[0].date, { count: items.length + 2 }))
+        .filter((idea) => !used.has(normalizeContentKey(idea)));
+      const context = readJson(ideaContextPath, {});
+      items.forEach((item, index) => {
+        if (!ideas[index]) return;
+        const info = context[normalizeContentKey(ideas[index])] || {};
+        updateWeekItem(item.id, { idea: ideas[index], ideaKind: info.kind || 'nueva', ideaBasedOn: info.basedOn?.title || null });
+      });
+      console.log(`[semana] temas ${destinationId}: ${ideas.slice(0, items.length).join(' | ')}`);
+    } catch (error) {
+      console.warn(`[semana] no se pudieron planear los temas de ${destinationId} (${error.message}); se eligen dia por dia`);
+    }
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // La GPU llega a ~110 C con cada video: entre uno y otro se espera a que baje (como mucho 10 min).
@@ -4598,6 +5062,10 @@ async function runWeekWorker() {
   let ready = 0;
   let failed = 0;
   try {
+    if ((readWeekPlan()?.items || []).some((item) => item.status === 'queued' && !item.idea)) {
+      while (activeVideoJob || aiIdeasRunning) await sleep(30_000);
+      await planWeekIdeas();
+    }
     for (;;) {
       const item = readWeekPlan()?.items.find((candidate) => candidate.status === 'queued');
       if (!item) break;
@@ -4772,6 +5240,200 @@ async function publishDueWeekItems() {
   }
 }
 
+// ----- Informe semanal y compilado semanal (largo) de Vida con Dios -----
+const growthStatePath = path.join(dataDir, 'growth-state.json');
+let compilationRunning = false;
+
+function localHour(time = Date.now()) {
+  const [, sign, hours, minutes] = localUtcOffset.match(/([+-])(\d{2}):(\d{2})/);
+  const offsetMs = (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) * 60_000;
+  return new Date(time + offsetMs).getUTCHours();
+}
+
+async function performanceSummary({ force = false } = {}) {
+  const channels = {};
+  for (const destinationId of weekDestinations) {
+    try {
+      channels[destinationId] = await channelPerformance(destinationId, { force });
+    } catch (error) {
+      channels[destinationId] = { error: error.message };
+    }
+  }
+  return channels;
+}
+
+function performanceReportHtml(channels) {
+  const names = { religioso: 'Vida con Dios', fanspeliculas: 'Fans Películas y Novelas' };
+  const lines = ['📊 <b>Informe semanal de los canales</b>'];
+  for (const [destinationId, data] of Object.entries(channels)) {
+    lines.push('', `<b>${names[destinationId]}</b>`);
+    if (data.error) { lines.push(`No se pudo leer: ${escapeHtml(data.error)}`); continue; }
+    const weekly = data.weekly ? `${data.weekly.views} vistas en 7 días, +${data.weekly.subscribersGained}/-${data.weekly.subscribersLost} subs` : '';
+    lines.push(`${data.subscribers} suscriptores. ${weekly}. Mediana por video: ${data.medianViews} vistas.`);
+    lines.push('Mejores:');
+    for (const video of data.top.slice(0, 3)) lines.push(`  ✅ ${video.views} · ${escapeHtml(video.title)}${video.viewPercentage ? ` (${video.viewPercentage}% visto)` : ''}`);
+    lines.push('Peores:');
+    for (const video of data.bottom.slice(0, 2)) lines.push(`  ⚠️ ${video.views} · ${escapeHtml(video.title)}`);
+  }
+  lines.push('', 'Los temas de la próxima semana replican a los mejores con títulos nuevos (Studio → Semana).');
+  return lines.join('\n');
+}
+
+async function sendWeeklyReport({ force = false } = {}) {
+  const channels = await performanceSummary({ force: true });
+  await notifyTelegram(performanceReportHtml(channels));
+  const state = readJson(growthStatePath, {});
+  writeJson(growthStatePath, { ...state, lastReportWeek: localWeekKey(), lastReportAt: new Date().toISOString() });
+  return { ok: true, channels, forced: force };
+}
+
+// Une los videos religiosos publicados en la semana en un video largo con capitulos (cuenta horas de reproduccion).
+async function buildWeeklyCompilation() {
+  if (compilationRunning) throw new Error('Ya se esta armando un compilado.');
+  if (activeVideoJob) throw new Error('Hay un video generandose; intenta cuando termine.');
+  compilationRunning = true;
+  try {
+    const candidates = generatedVideoCandidates('religioso')
+      .filter((item) => isReviewableVideoCandidate(item) && !item.metadata.compilation && !isRejectedVideoCandidate(item))
+      .filter((item) => findContentItem(item.metadata.contentId)?.status === 'published')
+      // Fecha real de salida: la programada (published_at se marca cuando el PC enciende, puede ser dias despues).
+      .map((item) => ({ ...item, releasedAt: item.metadata.scheduled_publish_at || item.metadata.published_at }))
+      .filter((item) => Date.now() - Date.parse(item.releasedAt || 0) <= 8 * 86_400_000)
+      .sort((a, b) => Date.parse(a.releasedAt) - Date.parse(b.releasedAt))
+      .slice(-7);
+    if (candidates.length < 4) throw new Error(`Solo hay ${candidates.length} videos publicados con MP4 en los ultimos 8 dias; hacen falta al menos 4.`);
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15).toLowerCase().replace(/[^a-z0-9]/g, '-');
+    const slug = `auto-${stamp}-religioso-compilado`;
+    const generatedDir = path.join(dataDir, 'generated-videos');
+    const workDir = path.join(generatedDir, slug);
+    fs.mkdirSync(workDir, { recursive: true });
+    const outputName = `${slug}.mp4`;
+    const outputPath = path.join(generatedDir, outputName);
+    const introSeconds = 4;
+    const cover = fs.readdirSync(candidates[0].dir).filter((name) => /^scene-.*\.png$/.test(name)).sort()[0];
+    fs.writeFileSync(path.join(workDir, 'intro-1.txt'), 'Reflexiones de la semana');
+    fs.writeFileSync(path.join(workDir, 'intro-2.txt'), `${candidates.length} mensajes de fe para escuchar con calma`);
+    const font = '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf';
+    const introInput = cover
+      ? ['-loop', '1', '-t', String(introSeconds), '-i', path.join(candidates[0].dir, cover)]
+      : ['-f', 'lavfi', '-t', String(introSeconds), '-i', 'color=c=0x2b2118:s=1920x1080:r=30'];
+    const args = ['-y', '-v', 'error', ...introInput, '-f', 'lavfi', '-t', String(introSeconds), '-i', 'anullsrc=r=44100:cl=stereo'];
+    for (const item of candidates) args.push('-i', item.filePath);
+    const filters = [
+      // Video largo en horizontal 16:9 (se ve mejor en computadora y TV); cada Short va centrado sobre un fondo difuminado.
+      `[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,boxblur=22:2,eq=brightness=-0.18,`
+      + `drawtext=fontfile=${font}:textfile=${path.join(workDir, 'intro-1.txt')}:fontcolor=white:fontsize=84:x=(w-tw)/2:y=h*0.38:borderw=4:bordercolor=black@0.5,`
+      + `drawtext=fontfile=${font}:textfile=${path.join(workDir, 'intro-2.txt')}:fontcolor=white:fontsize=48:x=(w-tw)/2:y=h*0.38+130:borderw=3:bordercolor=black@0.5,`
+      + 'fps=30,format=yuv420p,setsar=1[v0]',
+      '[1:a]aformat=sample_rates=44100:channel_layouts=stereo[a0]',
+    ];
+    candidates.forEach((_, index) => {
+      const input = index + 2;
+      filters.push(`[${input}:v]split[bg${index}][fg${index}]`);
+      filters.push(`[bg${index}]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,boxblur=30:3,eq=brightness=-0.22[bgb${index}]`);
+      filters.push(`[fg${index}]scale=-2:1080[fgs${index}]`);
+      filters.push(`[bgb${index}][fgs${index}]overlay=(W-w)/2:0,fps=30,format=yuv420p,setsar=1[v${index + 1}]`);
+      filters.push(`[${input}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo[a${index + 1}]`);
+    });
+    const parts = Array.from({ length: candidates.length + 1 }, (_, index) => `[v${index}][a${index}]`).join('');
+    filters.push(`${parts}concat=n=${candidates.length + 1}:v=1:a=1[v][a]`);
+    logStep(`compilado semanal: ${candidates.length} videos`);
+    await runCommand('ffmpeg', [...args, '-filter_complex', filters.join(';'), '-map', '[v]', '-map', '[a]',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath], { timeout: 40 * 60_000 });
+    // Capitulos de YouTube: el primero en 0:00 y cada uno de 10 s o mas.
+    const fmt = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+    let cursor = introSeconds;
+    const chapters = ['0:00 Introducción'];
+    for (const item of candidates) {
+      chapters.push(`${fmt(cursor)} ${item.metadata.title}`);
+      cursor += Number(item.metadata.quality?.duration || item.metadata.duration || 0);
+    }
+    const probe = JSON.parse((await runCommand('ffprobe', ['-v', 'error', '-show_entries', 'format=duration,size', '-of', 'json', outputPath])).stdout || '{}');
+    const duration = Number(probe.format?.duration || 0);
+    const contentId = contentItemId('VID');
+    const firstDay = new Date(candidates[0].releasedAt).toLocaleDateString('es', { day: 'numeric', month: 'long', timeZone: 'America/Santo_Domingo' });
+    const title = `Reflexiones de la semana para encontrar paz (desde el ${firstDay})`;
+    const references = [...new Set(candidates.map((item) => item.metadata.bible_reference).filter(Boolean))];
+    const description = [
+      `Las ${candidates.length} reflexiones de esta semana de Vida con Dios en un solo video, para escucharlas con calma, orar o dormir con un mensaje de fe.`,
+      '',
+      ...chapters,
+      '',
+      references.length ? `Pasajes: ${references.join(', ')}.` : '',
+      'Cuéntanos en los comentarios cuál te habló más esta semana.',
+      '',
+      '#Fe #Dios #Oracion #Devocional #Cristianos',
+    ].filter((line, index, all) => line || all[index - 1]).join('\n');
+    const metadata = {
+      contentId,
+      fileName: outputName,
+      video_url: `${appBaseUrl}/media/video/${outputName}`,
+      title,
+      hook: 'Reflexiones de la semana',
+      description,
+      pinned_comment: '¿Cuál de estas reflexiones te habló más esta semana y por qué?',
+      script: candidates.map((item) => item.metadata.script).join('\n\n'),
+      scenes: [],
+      duration,
+      speech_duration: duration,
+      compilation: true,
+      compiled_from: candidates.map((item) => item.metadata.contentId),
+      destinationId: 'religioso',
+      destination: 'Vida con Dios',
+      idea: title,
+      ideaIndex: 0,
+      contentKey: normalizeContentKey(`compilado semanal ${candidates[0].metadata.contentId}`),
+      displayBrand: 'Vida con Dios',
+      youtubeChannelKey: 'vida_con_dios',
+      youtubeChannelLabel: youtubeChannels.vida_con_dios.label,
+      shouldPublishYouTube: true,
+      quality: { width: 1920, height: 1080, duration, bytes: Number(probe.format?.size || 0), passed: duration > 60 },
+      generated_at: new Date().toISOString(),
+      test: false,
+      telegram_send_allowed: true,
+    };
+    writeJson(path.join(workDir, 'metadata.json'), metadata);
+    upsertContentItem({
+      contentId,
+      type: 'video',
+      status: 'preview_ready',
+      destinationId: 'religioso',
+      destination: 'Vida con Dios',
+      idea: title,
+      contentKey: metadata.contentKey,
+      fileName: outputName,
+      video_url: metadata.video_url,
+      description,
+      quality: metadata.quality,
+      youtubeChannelKey: 'vida_con_dios',
+      compilation: true,
+    });
+    writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastCompilationWeek: localWeekKey(), lastCompilationId: contentId });
+    await notifyTelegram(`🎬 <b>Compilado semanal listo</b>\n${escapeHtml(title)} (${fmt(duration)} min)\nRevísalo y apruébalo en ${appBaseUrl}/studio (Por aprobar). Va solo a YouTube como video largo horizontal (no a Reels ni TikTok).`).catch(() => {});
+    return { ok: true, contentId, title, duration, videos: candidates.length };
+  } finally {
+    compilationRunning = false;
+  }
+}
+
+// Cada 15 min: el lunes desde las 8:00 manda el informe; el domingo desde las 15:00 arma el compilado.
+async function growthTick() {
+  const state = readJson(growthStatePath, {});
+  const weekday = new Date(`${localDateKey()}T12:00:00Z`).getUTCDay();
+  const hour = localHour();
+  if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
+    await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
+  }
+  if (weekday === 0 && hour >= 15 && state.lastCompilationWeek !== localWeekKey() && !activeVideoJob && !compilationRunning) {
+    try {
+      await buildWeeklyCompilation();
+    } catch (error) {
+      console.warn(`[compilado] ${error.message}`);
+      writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastCompilationWeek: localWeekKey(), lastCompilationError: error.message });
+    }
+  }
+}
+
 function weekPlanView() {
   const plan = readWeekPlan();
   const today = localDateKey();
@@ -4784,6 +5446,8 @@ function weekPlanView() {
         date: item.date,
         destinationId: item.destinationId,
         idea: item.idea,
+        ideaKind: item.ideaKind || null,
+        ideaBasedOn: item.ideaBasedOn || null,
         status: weekItemStatus(item),
         contentId: item.contentId,
         title: content?.title || null,
@@ -4962,6 +5626,10 @@ async function saveStudioSettings(body) {
         ? body.elevenLabs.destinations.filter((id) => ['religioso', 'fanspeliculas'].includes(id))
         : current.elevenLabs.destinations,
     },
+    videoFormat: Object.fromEntries(['religioso', 'fanspeliculas'].map((id) => {
+      const value = body.videoFormat?.[id] ?? current.videoFormat?.[id];
+      return [id, value === 'clasico' ? 'clasico' : 'corto'];
+    })),
   };
   if (body.facebookPages && typeof body.facebookPages === 'object') {
     const connected = new Set((await facebookConnectedPages()).map((page) => page.pageId));
@@ -5135,6 +5803,9 @@ async function handleStudio(req, res, url) {
     }
     if (route === 'reject') return json(res, 200, rejectContent(`RECHAZAR ${String(body.contentId || '')}`));
     if (route === 'week-start') return json(res, 200, startWeekPlan());
+    if (route === 'performance') return json(res, 200, { ok: true, channels: await performanceSummary({ force: Boolean(body.force) }) });
+    if (route === 'weekly-report') return json(res, 200, await sendWeeklyReport({ force: true }));
+    if (route === 'compilation') return json(res, 200, await buildWeeklyCompilation());
     if (route === 'week-cancel') return json(res, 200, cancelWeekPlan());
     if (route === 'week-retry') return json(res, 200, retryWeekItem(String(body.id || '')));
     if (route === 'week-approve') return json(res, 200, await approveWeekItem(String(body.contentId || ''), body));
@@ -5661,10 +6332,24 @@ if (require.main === module) {
   setInterval(runWeekWorker, 15 * 60_000);
   setTimeout(publishDueWeekItems, 30_000);
   setInterval(publishDueWeekItems, 60_000);
+  setTimeout(growthTick, 3 * 60_000);
+  setInterval(growthTick, 15 * 60_000);
 }
 
 module.exports = {
   buildMultiplatformPlan,
+  planWeekIdeas,
+  buildWeeklyCompilation,
+  sendWeeklyReport,
+  channelPerformance,
+  entertainmentNews,
+  factsForIdea,
+  titleProblem,
+  buildVideoPlanPrompt,
+  videoFormatFor,
+  performanceReportHtml,
+  performanceSummary,
+  applyCustomIdea,
   findStockClip,
   generateQualifiedVideoPlan,
   renderAutomatedVideo,

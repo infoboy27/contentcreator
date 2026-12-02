@@ -183,6 +183,10 @@ ol.steps li { margin-bottom: 4px; }
     <section id="canales">
       <div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">Dónde se publica cada video</h2><button class="btn" id="checkChannels">Comprobar conexión</button></div>
       <div id="channelsBox"><p class="muted">Comprobando…</p></div>
+      <div class="row" style="justify-content:space-between;margin:24px 0 12px"><h2 style="margin:0">Rendimiento (últimas 2 semanas)</h2>
+        <div class="row"><button class="btn" id="perfRefresh">Actualizar</button><button class="btn" id="perfReport">Enviar informe a Telegram</button><button class="btn" id="perfCompilation">Armar compilado semanal</button></div></div>
+      <p class="small muted">Los temas de cada semana replican a los mejores con títulos nuevos. Cada lunes llega el informe por Telegram y cada domingo se arma el compilado largo de Vida con Dios (cuenta horas de reproducción).</p>
+      <div id="perfBox" class="channels"><p class="muted">Pulsa Actualizar.</p></div>
     </section>
 
     <section id="ajustes">
@@ -213,6 +217,10 @@ ol.steps li { margin-bottom: 4px; }
           <label class="row" style="margin-bottom:8px"><input type="checkbox" id="cinematicLook"> <span>Look cine: grano, color de película y leve cámara en mano</span></label>
           <label class="row" style="margin-bottom:8px"><input type="checkbox" id="realClips"> <span>Clips reales (solo Vida con Dios): tomas de apoyo de Pixabay (manos, Biblia, luz, lugares) entre las imágenes IA</span></label>
           <p class="small muted" style="margin-bottom:16px">Si no hay un clip que encaje, se usa la imagen IA como siempre. Prueba primero con “Generar prueba”.</p>
+          <h2 style="margin-top:20px">Duración de los videos</h2>
+          <label class="field"><span>Vida con Dios</span><select id="fmtRel"><option value="corto">Corto 35-50 s (recomendado: se ve completo y en bucle)</option><option value="clasico">Clásico 60-90 s</option></select></label>
+          <label class="field"><span>Farándula y novelas</span><select id="fmtPel"><option value="corto">Corto 40-58 s (recomendado)</option><option value="clasico">Clásico 60-90 s</option></select></label>
+          <p class="small muted" style="margin-bottom:16px">Los datos de YouTube muestran que los Shorts de 30-50 s retienen mucho más que los de 80-90 s. TikTok solo paga videos de más de 1 minuto, pero para eso pide 10.000 seguidores.</p>
           <h2 style="margin-top:20px">Facebook (Reels)</h2>
           <label class="field"><span>Página para Vida con Dios</span><select id="fbReligioso"><option value="">No publicar en Facebook</option></select></label>
           <label class="field"><span>Página para Películas</span><select id="fbPeliculas"><option value="">No publicar en Facebook</option></select></label>
@@ -240,7 +248,7 @@ ol.steps li { margin-bottom: 4px; }
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const labels = { religioso: 'Vida con Dios', fanspeliculas: 'Películas' };
+const labels = { religioso: 'Vida con Dios', fanspeliculas: 'Farándula y novelas' };
 const statusLabels = { scheduled: ['Programado', 'ok'], publish_failed: ['Falló la publicación', 'bad'], preview_ready: ['Por aprobar', 'warn'], published: ['Publicado', 'ok'], rejected: ['Rechazado', 'bad'], approved: ['Aprobado', 'ok'], test: ['Prueba', ''] };
 let state = null;
 let tiktokConnected = false;
@@ -312,6 +320,7 @@ function selectTab(tab) {
   $$('main section').forEach((s) => s.classList.toggle('on', s.id === tab));
   storage('cc-tab', tab);
   if (tab === 'canales' || tab === 'ajustes') loadChannels();
+  if (tab === 'canales' && !$('#perfBox').dataset.loaded) { $('#perfBox').dataset.loaded = '1'; loadPerformance(); }
 }
 $('#tabs').addEventListener('click', (event) => {
   const button = event.target.closest('button[data-tab]');
@@ -578,6 +587,36 @@ async function loadChannels() {
 }
 $('#checkChannels').addEventListener('click', loadChannels);
 
+async function loadPerformance(force = false) {
+  const box = $('#perfBox');
+  box.innerHTML = '<p class="muted">Leyendo YouTube…</p>';
+  try {
+    const { channels } = await api('performance', { force });
+    box.innerHTML = Object.entries(channels).map(([id, d]) => {
+      if (d.error) return `<div class="card channel"><h3>${esc(labels[id] || id)}</h3><div class="alert">${esc(d.error)}</div></div>`;
+      const row = (v, ok) => `<li>${ok ? '✅' : '⚠️'} <b>${v.views}</b> · ${esc(v.title)}${v.viewPercentage ? ` <span class="muted">(${v.viewPercentage}% visto)</span>` : ''}</li>`;
+      return `<div class="card channel"><h3>${esc(labels[id] || id)}</h3>
+        <div class="chips" style="margin-bottom:8px"><span class="chip">${d.subscribers} subs</span>${d.weekly ? `<span class="chip">${d.weekly.views} vistas 7 días</span><span class="chip ok">+${d.weekly.subscribersGained} subs</span>` : ''}<span class="chip">mediana ${d.medianViews}</span></div>
+        <p class="small"><b>Mejores</b></p><ul class="small">${d.top.slice(0, 4).map((v) => row(v, true)).join('')}</ul>
+        <p class="small"><b>Peores</b></p><ul class="small">${d.bottom.slice(0, 3).map((v) => row(v, false)).join('')}</ul></div>`;
+    }).join('');
+  } catch (error) { box.innerHTML = `<div class="alert">${esc(error.message)}</div>`; }
+}
+$('#perfRefresh').addEventListener('click', () => loadPerformance(true));
+$('#perfReport').addEventListener('click', async () => {
+  try { await api('weekly-report', {}); toast('Informe enviado a Telegram.'); } catch (error) { toast(error.message, 6000); }
+});
+$('#perfCompilation').addEventListener('click', async () => {
+  if (!confirm('¿Armar ahora el compilado con los videos de Vida con Dios publicados esta semana? Tarda unos minutos y queda en Por aprobar.')) return;
+  const button = $('#perfCompilation');
+  button.disabled = true;
+  button.textContent = 'Armando…';
+  try { const r = await api('compilation', {}); toast(`Compilado listo (${r.videos} videos). Revísalo en Por aprobar.`, 7000); } catch (error) { toast(error.message, 8000); }
+  button.disabled = false;
+  button.textContent = 'Armar compilado semanal';
+  refresh();
+});
+
 const dayFormat = new Intl.DateTimeFormat('es', { weekday: 'long', day: 'numeric', month: 'short', timeZone: 'UTC' });
 function whenText(iso) {
   return new Date(iso).toLocaleString('es', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -598,7 +637,7 @@ function renderWeek() {
   $('#weekCancel').hidden = !items.some((i) => i.status === 'queued');
   $('#weekHelp').innerHTML = open
     ? `Generando: quedan ${open} de ${items.filter((i) => i.date >= week.startDate).length} videos (unos 20 min cada uno). Deja el PC encendido; si se apaga, sigue al volver.`
-    : `Genera 7 días seguidos de videos (1 de Vida con Dios + 1 de Películas por día, unas 5 horas). Los apruebas aquí y cada uno sale solo a las <b>${esc(week.publishTime || '7:00')}</b> de su día en YouTube, Facebook y la bandeja de TikTok. YouTube queda programado al aprobar, así que sale a su hora aunque el PC esté apagado; Facebook y TikTok salen cuando el PC esté encendido.`;
+    : `Genera 7 días seguidos de videos (1 de Vida con Dios + 1 de Farándula y novelas por día, unas 4 horas). Los temas se eligen con los resultados reales: la mitad replica a los mejores de las 2 semanas anteriores y, en farándula, el resto sale de noticias reales de la semana. Los apruebas aquí y cada uno sale solo a las <b>${esc(week.publishTime || '7:00')}</b> de su día en YouTube, Facebook y la bandeja de TikTok. YouTube queda programado al aprobar, así que sale a su hora aunque el PC esté apagado; Facebook y TikTok salen cuando el PC esté encendido.`;
   const key = JSON.stringify(items);
   const list = $('#weekList');
   if (list.dataset.key === key) return;
@@ -616,7 +655,7 @@ function renderWeek() {
       const pl = i.platforms ? Object.entries({ youtube: 'YouTube', facebook: 'Facebook', tiktok: 'TikTok' })
         .filter(([k]) => i.platforms[k] !== 'off')
         .map(([k, name]) => `<span class="chip ${i.platforms[k] === 'ok' ? 'ok' : i.platforms[k] === 'error' ? 'bad' : ''}" title="${i.platforms[k] === 'ok' ? 'Programado / enviado' : i.platforms[k] === 'error' ? 'Falló' : 'Pendiente'}">${i.platforms[k] === 'ok' ? '✓' : i.platforms[k] === 'error' ? '✗' : '…'} ${name}</span>`).join(' ') : '';
-      return `<div class="witem"><div class="txt"><span class="chip">${esc(labels[i.destinationId] || i.destinationId)}</span> <span class="chip ${cls}">${esc(text)}</span> ${pl}<div>${esc(i.title || i.idea || 'Idea pendiente')}</div>${i.error ? `<div class="small" style="color:var(--bad)">${esc(i.error)}</div>` : ''}</div><div class="row">${actions}</div></div>`;
+      return `<div class="witem"><div class="txt"><span class="chip">${esc(labels[i.destinationId] || i.destinationId)}</span> <span class="chip ${cls}">${esc(text)}</span> ${pl}<div>${esc(i.title || i.idea || 'Idea pendiente')}</div>${i.ideaBasedOn ? `<div class="small muted">🔁 Replica de: ${esc(i.ideaBasedOn)}</div>` : ''}${i.error ? `<div class="small" style="color:var(--bad)">${esc(i.error)}</div>` : ''}</div><div class="row">${actions}</div></div>`;
     }).join('')}</div>
   </div>`).join('');
 }
@@ -755,6 +794,8 @@ async function renderSettings() {
   $('#voiceNatural').checked = s.voiceNatural;
   $('#cinematicLook').checked = Boolean(s.cinematicLook);
   $('#realClips').checked = Boolean(s.realClips);
+  $('#fmtRel').value = s.videoFormat?.religioso || 'corto';
+  $('#fmtPel').value = s.videoFormat?.fanspeliculas || 'corto';
   const el = s.elevenLabs || { enabled: false, perWeek: 2, destinations: ['religioso'] };
   $('#elEnabled').checked = Boolean(el.enabled);
   $('#elPerWeek').value = el.perWeek;
@@ -782,6 +823,7 @@ $('#saveSettings').addEventListener('click', async () => {
       voiceNatural: $('#voiceNatural').checked,
       cinematicLook: $('#cinematicLook').checked,
       realClips: $('#realClips').checked,
+      videoFormat: { religioso: $('#fmtRel').value, fanspeliculas: $('#fmtPel').value },
       elevenLabs: {
         enabled: $('#elEnabled').checked,
         perWeek: Number($('#elPerWeek').value),
