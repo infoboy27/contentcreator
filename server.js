@@ -5582,11 +5582,14 @@ async function captureAlofokeSource(workDir, { url = '', minutes = 20, startMinu
   const sourcePath = path.join(workDir, 'source.mp4');
   const ytdlp = ['--js-runtimes', 'node', '--no-playlist', '--no-warnings'];
   if (!url) {
-    const { stdout } = await runCommand(ytDlpPath, [...ytdlp, '-f', 'b[height<=720]/b', '-g', alofokeLiveUrl], { timeout: 3 * 60_000 });
-    const hls = stdout.trim().split('\n').filter(Boolean).pop();
-    if (!hls) throw new Error('No encontre el directo de La Casa de Alofoke.');
+    // El directo da video y audio por separado (p. ej. 311 = 720p y 234 = audio): se piden los dos y se unen al grabar.
+    const { stdout } = await runCommand(ytDlpPath, [...ytdlp, '-f', 'bv*[height<=720]+ba/b[height<=720]/b', '-g', alofokeLiveUrl], { timeout: 3 * 60_000 });
+    const urls = stdout.trim().split('\n').filter((line) => line.startsWith('http'));
+    if (!urls.length) throw new Error('No encontre el directo de La Casa de Alofoke.');
     logStep(`grabando ${Math.round(seconds / 60)} min del directo de La Casa de Alofoke`);
-    await runCommand('ffmpeg', ['-y', '-v', 'error', '-i', hls, '-t', String(seconds), '-c', 'copy', '-bsf:a', 'aac_adtstoasc', sourcePath], { timeout: (seconds + 600) * 1000 });
+    const inputs = urls.slice(0, 2).flatMap((streamUrl) => ['-i', streamUrl]);
+    const maps = urls.length > 1 ? ['-map', '0:v:0', '-map', '1:a:0'] : [];
+    await runCommand('ffmpeg', ['-y', '-v', 'error', ...inputs, ...maps, '-t', String(seconds), '-c', 'copy', '-bsf:a', 'aac_adtstoasc', sourcePath], { timeout: (seconds + 600) * 1000 });
   } else {
     const start = Math.max(0, Number(startMinute) || 0) * 60;
     logStep(`descargando ${Math.round(seconds / 60)} min de ${url}`);
@@ -5758,8 +5761,9 @@ ${buildKaraokeEvents(words).join('\n')}
   const filters = [
     '[0:v]split[bgsrc][fgsrc]',
     '[bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:2,eq=brightness=-0.25[bg]',
-    "[fgsrc]crop='min(iw,ih*4/3)':ih,scale=1080:810[fg]",
-    `[bg][fg]overlay=0:555,fps=30,format=yuv420p,ass=${assPath}[v]`,
+    // Cuadro completo 16:9: las tomas de La Casa son planos abiertos con mucha gente (un recorte dejaria fuera a los de los bordes).
+    '[fgsrc]scale=1080:608[fg]',
+    `[bg][fg]overlay=0:656,fps=30,format=yuv420p,ass=${assPath}[v]`,
     `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume='if(lt(t,${duckUntil.toFixed(2)}),0.22,1)':eval=frame[orig]`,
     '[1:a]aresample=44100,aformat=channel_layouts=stereo,adelay=300:all=1,volume=1.6[nar]',
     '[orig][nar]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5[a]',
