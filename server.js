@@ -1153,6 +1153,9 @@ const studioSettingsDefaults = {
   },
   // Duracion por canal: "corto" (35-58 s, recomendado por los datos) o "clasico" (60-95 s).
   videoFormat: { religioso: 'corto', fanspeliculas: 'corto' },
+  // Compilado automatico de los domingos: pausado (auditoria 2026-12-07: 23 vistas, 3 % visto).
+  // El boton del Studio (Canales > Rendimiento) lo sigue armando a mano.
+  weeklyCompilation: false,
 };
 let studioSettingsCache = null;
 
@@ -1193,7 +1196,8 @@ const pixabayApiKey = process.env.PIXABAY_API_KEY || '';
 // los de 80-90 s se abandonan a la mitad. Se puede volver al formato clasico en Studio > Ajustes > Duracion.
 const videoFormatPresets = {
   corto: {
-    religioso: { minSeconds: 35, maxSeconds: 52, scenes: 6, sceneWords: [16, 20] },
+    // Auditoria 2026-12-07: a 42-52 s la gente veia solo 9-27 s; a 29-38 s los videos se repetian en bucle.
+    religioso: { minSeconds: 30, maxSeconds: 42, scenes: 5, sceneWords: [15, 19] },
     fanspeliculas: { minSeconds: 40, maxSeconds: 58, scenes: 7, sceneWords: [16, 20] },
   },
   clasico: {
@@ -1439,6 +1443,9 @@ function buildVideoPlanPrompt({ destination, idea, generationVersion, recentScri
     `- "pinned_comment": un comentario del canal para fijar debajo del video: una pregunta corta y concreta sobre el tema (maximo 20 palabras) que invite a responder con una experiencia u opinion. Sin emojis ni hashtags.`,
     `Asi el guion completo queda entre ${format.minWords} y ${format.maxWords} palabras (unos ${format.minSeconds} a ${format.maxSeconds - 5} segundos de locucion). Ninguna escena puede pasar de ${wordsMax + 2} palabras.`,
     'La primera escena es el gancho: una frase especifica que atrape en los primeros 2 segundos, sin saludos ni introducciones. La ultima escena cierra la idea con una llamada a la accion propia.',
+    destination.id === 'religioso'
+      ? 'GANCHO (lo mas importante: la gente decide en 2 segundos si se queda): la PRIMERA oracion tiene como maximo 12 palabras y nombra un dolor concreto en segunda persona o hace una pregunta directa ("¿Sientes que oras y nadie te escucha?", "Si hoy no tienes fuerzas para orar"). El "hook" en pantalla dice lo mismo con otras palabras. Nada de frases generales sobre Dios en la escena 1. La ultima frase debe enlazar con la primera, para que al repetirse el video se sienta continuo.'
+      : '',
     `Usa en el guion estas palabras clave del tema: ${significantTopicWords(idea).join(', ')}.`,
     'La narracion es SOLO lo que se escucha en voz alta: nunca menciones la pantalla, la camara, la imagen ni lo que el espectador ve; esas descripciones van solo en "visual".',
     destination.id === 'religioso'
@@ -3643,12 +3650,15 @@ const sensitiveNewsPattern = /hacen el amor|sexo|sexual|er[oó]tic|asesin|muer|f
 // Solo novelas turcas, mexicanas o dominicanas y farandula de RD (fuera series espanolas, italianas, Hollywood).
 const novelaScopePattern = /turc|estambul|mexican|televisa|las ?estrellas|telemundo|univisi|\bvix\b|dominican|yaman|k[iı]van[cç]|tvnotas/i;
 const farandulaScopePattern = /dominican|\bRD\b|alofoke|santo domingo|santiago de los caballeros/i;
+// La farandula ademas tiene que ser de espectaculo (se colo "Cinco periodistas ingresan a la Academia de Historia").
+const farandulaShowPattern = /artista|cantante|actor|actriz|presentador|influencer|youtuber|streamer|reality|\bshow\b|concierto|gira|premio|soberano|farándula|farandula|famos|celebridad|telenovela|novela|serie|pel[ií]cula|merengue|bachata|dembow|urbano|reguet|rapero|alofoke|tiktok|programa de (tv|televisi)|estreno|álbum|album|canci[oó]n|video ?clip|boda|pareja|romance/i;
 const dominicanSources = /\.do$|diariolibre|listindiario|remolacha|deultimominuto|elnuevodiario|n digital|cdn\.com\.do|z101|elcaribe/i;
 function newsInScope(item) {
   const text = `${item.title} ${item.snippet} ${item.source}`;
   if (sensitiveNewsPattern.test(`${item.title} ${item.snippet}`)) return false;
   if (/\.br$/.test(item.source) || /\b(n[aã]o|tamb[eé]m|dezembro|quarta|pr[oó]ximo cap[ií]tulo da|resumo)\b/i.test(text)) return false;
-  return item.kind === 'novela' ? novelaScopePattern.test(text) : (farandulaScopePattern.test(text) || dominicanSources.test(item.source));
+  if (item.kind === 'novela') return novelaScopePattern.test(text);
+  return (farandulaScopePattern.test(text) || dominicanSources.test(item.source)) && farandulaShowPattern.test(`${item.title} ${item.snippet}`);
 }
 
 // Los ganadores de antes del cambio a farandula y novelas no se replican (eran otro tipo de video).
@@ -3952,9 +3962,9 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     `Canal: ${description}`,
     `Propon ${count + 5} temas para los proximos videos. Cada tema es el TITULO publico del video: entre 5 y 11 palabras, concreto, que nombre una situacion, emocion o historia especifica.`,
     winners.length ? `Videos que MEJOR funcionaron en las ultimas 2 semanas (numerados):\n${winners.map((video, index) => `${index + 1}. "${video.title}" (${video.views} vistas${video.viewPercentage ? `, ${video.viewPercentage}% visto` : ''})`).join('\n')}` : '',
-    replicaCount ? `${replicaCount} de los temas deben ser "replica": el MISMO tema o dolor de uno de esos videos ganadores, con un titulo totalmente distinto y un angulo nuevo (otra situacion, otra pregunta, otro momento). En "based_on" pon el numero del ganador.` : '',
+    replicaCount ? `${replicaCount} de los temas deben ser "replica": el MISMO tema o dolor de uno de esos videos ganadores, con un titulo totalmente distinto y un angulo nuevo (otra situacion, otra pregunta, otro momento). En "based_on" pon el numero del ganador.${destinationId === 'fanspeliculas' ? ' En novelas, la replica es la MISMA novela pero OTRO hecho o capitulo de las noticias, nunca el mismo suceso contado otra vez.' : ''}` : '',
     destinationId === 'fanspeliculas'
-      ? 'Enfoque del canal: telenovelas del momento (turcas, mexicanas y dominicanas) y farandula dominicana. Unos dos tercios de los temas deben ser de NOVELAS y el resto de FARANDULA. Descarta noticias de otros temas (series espanolas, cine de Hollywood, deportes, politica, musica internacional).'
+      ? 'Enfoque del canal: telenovelas del momento (turcas, mexicanas y dominicanas), que son lo que mas ve la audiencia; la farandula dominicana es solo ocasional. Casi todos los temas (6 de cada 7) deben ser de NOVELAS: capitulos, giros de la trama, parejas, villanos, estrenos y finales. Los de FARANDULA solo de artistas o del espectaculo. Descarta noticias de otros temas (series espanolas, cine de Hollywood, deportes, politica, cultura, instituciones, musica internacional).'
       : '',
     news.length ? `Noticias reales de esta semana (numeradas). Los temas "nueva" de este canal DEBEN salir de estas noticias; en "news" pon los numeros de las noticias que usa (1 a 3):\n${news.map((item, index) => `${index + 1}. [${item.kind === 'novela' ? 'NOVELA' : 'FARANDULA'}] ${item.title} — ${item.snippet.slice(0, 160)} (${item.source})`).join('\n')}` : '',
     news.length ? 'Elige las noticias con mas interes para fans latinos (capitulos que dan de que hablar, estrenos, finales, rating, regresos, realities). Cada tema trata UNA sola noticia y su titulo es FIEL a ella: no mezcles ganchos de otros videos con personas reales, no insinues romances, peleas ni escandalos que la noticia no afirma, y nada sobre el cuerpo, la salud o la vida sexual de nadie.' : '',
@@ -3980,7 +3990,15 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     try { assertAllowedText(idea); } catch { continue; }
     const winner = raw.kind === 'replica' ? winners[Number(raw.based_on) - 1] : null;
     // Una replica puede compartir tema con su ganador, pero no ser casi el mismo titulo.
-    if (winner ? overlap(idea, [significantTopicWords(winner.title)]) >= 0.75 : overlap(idea, seenWords) >= 0.6) continue;
+    // En novelas la replica debe contar OTRO momento de la misma novela, no el mismo hecho ("Jeronimo pide/exige su parte del rancho").
+    const replicaLimit = destinationId === 'fanspeliculas' ? 0.5 : 0.75;
+    if (winner ? overlap(idea, [significantTopicWords(winner.title)]) >= replicaLimit : overlap(idea, seenWords) >= 0.6) continue;
+    // Ni casi iguales entre si ("Cuida tu cuerpo..." y "Cuidando tu cuerpo..." salieron en dias seguidos),
+    // ni dos replicas del mismo ganador, ni parecidos a titulos de los ultimos 30 dias.
+    if (overlap(idea, accepted.map((item) => significantTopicWords(item.idea))) >= 0.5) { debug(idea, 'descartada parecida a otra de la tanda'); continue; }
+    if (winner && accepted.some((item) => item.basedOn?.id === winner.id)) { debug(idea, 'descartada segunda replica del mismo ganador'); continue; }
+    // (Las nuevas ya se comparan con seenWords; una replica si puede parecerse a SU ganador, pero no a otros recientes.)
+    if (winner && overlap(idea, recentTitles.filter((title) => normalizeContentKey(title) !== normalizeContentKey(winner.title)).map(significantTopicWords).filter((words) => words.length)) >= 0.75) { debug(idea, 'descartada replica parecida a otro titulo reciente'); continue; }
     const sources = (Array.isArray(raw.news) ? raw.news : []).map((number) => news[Number(number) - 1]).filter(Boolean).slice(0, 3);
     if (destinationId === 'fanspeliculas' && !winner && news.length && !sources.length) { debug(idea, 'descartada sin noticia'); continue; }
     accepted.push({ idea, kind: winner ? 'replica' : 'nueva', basedOn: winner ? { id: winner.id, title: winner.title, views: winner.views } : null, sources });
@@ -3990,13 +4008,13 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
   const replicas = accepted.filter((item) => item.kind === 'replica').slice(0, replicaCount);
   let fresh = accepted.filter((item) => item.kind !== 'replica');
   if (destinationId === 'fanspeliculas') {
-    // Dos tercios novelas, un tercio farandula (si hay noticias de ambos tipos), intercalados.
+    // Auditoria 2026-12-07: las novelas tuvieron 190-510 vistas y la farandula 7-67.
+    // Casi todo novelas: como mucho 1 de farandula cada 7, y solo si faltan novelas para llenar.
     const novelas = fresh.filter((item) => item.sources.some((source) => source.kind === 'novela'));
-    const farandula = fresh.filter((item) => !novelas.includes(item)).slice(0, Math.max(1, Math.floor(count / 3)));
+    const farandula = fresh.filter((item) => !novelas.includes(item)).slice(0, Math.max(1, Math.floor(count / 7)));
     fresh = [];
     while (novelas.length || farandula.length) {
-      if (novelas.length) fresh.push(novelas.shift());
-      if (novelas.length) fresh.push(novelas.shift());
+      for (let k = 0; k < 6 && novelas.length; k += 1) fresh.push(novelas.shift());
       if (farandula.length) fresh.push(farandula.shift());
     }
   }
@@ -5030,8 +5048,14 @@ async function planWeekIdeas() {
         ...recentContentKeys(destinationId, 30),
         ...readWeekPlan().items.filter((other) => other.idea).map((other) => normalizeContentKey(other.idea)),
       ]);
+      // Contra los otros temas de la semana (el historial de 30 dias ya lo filtra generateAiIdeas, que deja replicar ganadores).
+      const usedWords = readWeekPlan().items.filter((other) => other.idea).map((other) => significantTopicWords(other.idea)).filter((words) => words.length);
+      const similar = (idea) => {
+        const words = significantTopicWords(idea);
+        return usedWords.some((other) => words.filter((word) => other.includes(word)).length / Math.max(1, Math.min(words.length, other.length)) >= 0.6);
+      };
       const ideas = (await generateAiIdeas(destinationId, items[0].date, { count: items.length + 2 }))
-        .filter((idea) => !used.has(normalizeContentKey(idea)));
+        .filter((idea) => !used.has(normalizeContentKey(idea)) && !similar(idea));
       const context = readJson(ideaContextPath, {});
       items.forEach((item, index) => {
         if (!ideas[index]) return;
@@ -5424,7 +5448,7 @@ async function growthTick() {
   if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
     await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
   }
-  if (weekday === 0 && hour >= 15 && state.lastCompilationWeek !== localWeekKey() && !activeVideoJob && !compilationRunning) {
+  if (studioSettings().weeklyCompilation && weekday === 0 && hour >= 15 && state.lastCompilationWeek !== localWeekKey() && !activeVideoJob && !compilationRunning) {
     try {
       await buildWeeklyCompilation();
     } catch (error) {
@@ -5609,6 +5633,7 @@ async function saveStudioSettings(body) {
     scriptProvider: ['openai', 'local'].includes(body.scriptProvider) ? body.scriptProvider : current.scriptProvider,
     voiceModel: current.voiceModel,
     voiceName: current.voiceName,
+    weeklyCompilation: typeof body.weeklyCompilation === 'boolean' ? body.weeklyCompilation : Boolean(current.weeklyCompilation),
     voiceSpeed: {
       religioso: clamp(body.voiceSpeed?.religioso, 0.75, 1.2, current.voiceSpeed.religioso),
       fanspeliculas: clamp(body.voiceSpeed?.fanspeliculas, 0.75, 1.2, current.voiceSpeed.fanspeliculas),
