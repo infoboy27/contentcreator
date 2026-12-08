@@ -5831,11 +5831,19 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
           logStep(`transcribiendo momento ${index + 1}/${windows.length}`);
           const wav = path.join(workDir, `window-${index}.wav`);
           await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(window.start), '-t', String(window.length), '-i', sourcePath, '-vn', '-ac', '1', '-ar', '16000', wav]);
-          window.words = (await transcribeWordsLocal(fs.readFileSync(wav)).catch(() => []))
+          // Si speaches se cae (p. ej. por memoria) espera a que vuelva y reintenta una vez.
+          const audio = fs.readFileSync(wav);
+          const rawWords = await transcribeWordsLocal(audio).catch(async (error) => {
+            logStep(`transcripcion fallo (${error.message}); reintento en 30 s`);
+            await new Promise((resolve) => setTimeout(resolve, 30_000));
+            return transcribeWordsLocal(audio).catch(() => []);
+          });
+          window.words = rawWords
             .map((word) => ({ word: String(word.word || '').trim(), start: Number(word.start), end: Number(word.end) }))
             .filter((word) => word.word && Number.isFinite(word.start) && Number.isFinite(word.end));
           fs.rmSync(wav, { force: true });
         }
+        if (!windows.some((window) => window.words.length)) throw new Error('No se pudo transcribir ningun momento (revisa speaches).');
         logStep('eligiendo los mejores momentos con la IA local');
         const moments = (await chooseAlofokeMoments(windows, wanted))
           .filter((moment) => windows[moment.window - 1] && !moment.sensitive)
