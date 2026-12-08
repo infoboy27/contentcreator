@@ -3028,6 +3028,8 @@ async function publishGeneratedVideo(command, options = {}) {
     ? { skipped: true, reason: 'El compilado semanal dura mas de 90 s; no es un Reel.' }
     : video.scheduled_facebook?.ok
     ? video.scheduled_facebook
+    : video.destinationId === 'alofoke'
+    ? await publishAlofokeReel(video, facebookPage)
     : await publishFacebookReel({
       pageId: facebookPage?.pageId,
       videoUrl: video.video_url,
@@ -5561,6 +5563,35 @@ function alofokeSettings() {
   return { ...alofokeDefaults, ...(readJson(studioSettingsPath, {}).alofoke || {}) };
 }
 
+// Meta mide espectadores unicos en 28 dias: mejor varios Reels repartidos en el dia que todos juntos.
+// Horarios en hora de RD; minimo 2 h entre clips. Si no hay hueco en 24 h, sale de inmediato (el chisme caduca).
+const alofokeSlots = ['10:00', '13:00', '16:00', '19:00', '21:30'];
+function alofokeNextSlot(now = Date.now()) {
+  const taken = readContentItems()
+    .filter((item) => item.destinationId === 'alofoke')
+    .map((item) => Date.parse(item.publish_result?.facebook?.scheduled_for || item.published_at || ''))
+    .filter((time) => Number.isFinite(time) && time > now - 2 * 3600_000);
+  for (let day = 0; day < 2; day += 1) {
+    for (const slot of alofokeSlots) {
+      const time = Date.parse(`${localDateKey(now + day * 86_400_000)}T${slot}:00${localUtcOffset}`);
+      if (time < now + 20 * 60_000 || time > now + 24 * 3600_000) continue;
+      if (taken.every((other) => Math.abs(other - time) >= 2 * 3600_000)) return time;
+    }
+  }
+  return null;
+}
+
+async function publishAlofokeReel(video, page) {
+  const slot = alofokeNextSlot();
+  const result = await publishFacebookReel({
+    pageId: page?.pageId,
+    videoUrl: video.video_url,
+    description: video.description,
+    scheduledPublishTime: slot ? Math.floor(slot / 1000) : null,
+  });
+  return slot && result.ok ? { ...result, scheduled_for: new Date(slot).toISOString() } : result;
+}
+
 function saveAlofokeSettings(body) {
   const saved = readJson(studioSettingsPath, {});
   const current = alofokeSettings();
@@ -6060,7 +6091,7 @@ function studioState() {
         youtubeChannel: youtubeChannels[metadata.youtubeChannelKey]?.label || null,
         tiktokManual: metadata.destinationId === 'religioso',
         facebookPage: facebookPublishingEnabled ? facebookPageFor(metadata.destinationId)?.pageName || null : null,
-        scheduledFor: weekItemForContent(item.contentId)?.publishAt || null,
+        scheduledFor: weekItemForContent(item.contentId)?.publishAt || item.publish_result?.facebook?.scheduled_for || null,
         scheduledYoutube: Boolean(metadata.scheduled_youtube?.ok),
         publishError: item.last_publish_error ? (item.last_publish_error.youtube?.error || item.last_publish_error.facebook?.error || 'Fallo la publicacion') : null,
         reconnectUrl: item.last_publish_error?.youtube?.reconnect_url || null,
@@ -6862,6 +6893,7 @@ if (require.main === module) {
 
 module.exports = {
   buildAlofokeClips,
+  alofokeNextSlot,
   alofokeLoudness,
   chooseAlofokeMoments,
   renderAlofokeClip,
