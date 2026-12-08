@@ -5850,7 +5850,8 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
           .map((moment) => {
             const window = windows[moment.window - 1];
             const start = Math.max(0, Math.min(Number(moment.start) || 0, window.length - 22));
-            const end = Math.min(window.length, Math.max(start + 22, Math.min(Number(moment.end) || start + 40, start + 55)));
+            const baseEnd = Math.min(window.length, Math.max(start + 22, Math.min(Number(moment.end) || start + 40, start + 55)));
+            const end = alofokeSentenceEnd(window.words, baseEnd, Math.min(window.length, start + 40));
             return { ...moment, window, start, end, title: polishSpanishText(moment.title), hook: polishSpanishText(moment.hook), intro: polishSpanishText(moment.intro), question: polishSpanishText(moment.question) };
           })
           .filter((moment) => !alofokeUnsafePattern.test(`${moment.title} ${moment.hook} ${moment.intro}`))
@@ -5946,6 +5947,18 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
 
 // Pedido pendiente de clips (data/alofoke-now.json, p. ej. {"minutes":15,"count":3}): se atiende apenas no haya otro video.
 const alofokeRequestPath = path.join(dataDir, 'alofoke-now.json');
+// Alarga el final del clip hasta que termine la frase (punto final o una pausa), sin pasar de "limit".
+function alofokeSentenceEnd(words, end, limit) {
+  if (end >= limit) return end;
+  const sorted = (words || []).filter((word) => word.end > end - 0.3).sort((a, b) => a.start - b.start);
+  for (const [index, word] of sorted.entries()) {
+    if (word.end > limit) break;
+    const next = sorted[index + 1];
+    if (/[.?!…]["”»)]*$/.test(word.word) || !next || next.start - word.end > 0.7) return Math.min(limit, word.end + 0.4);
+  }
+  return end;
+}
+
 function runPendingAlofokeRequest() {
   if (!fs.existsSync(alofokeRequestPath) || activeVideoJob || alofokeRunning || !fs.existsSync(ytDlpPath)) return false;
   const request = readJson(alofokeRequestPath, {});
@@ -6928,6 +6941,7 @@ module.exports = {
   alofokeFramesSafe,
   transcribeWordsLocal,
   alofokeWindows,
+  alofokeSentenceEnd,
   findRealPersonPhoto,
   applyRealPhotos,
   autoStartWeekIfNeeded,
