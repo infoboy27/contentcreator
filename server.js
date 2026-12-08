@@ -1542,8 +1542,13 @@ function videoPlanProblems(plan, destination) {
     }
     if (wordCount(scene.narration) > format.sceneWords[1] + 14) problems.push(`la narracion de la escena ${index + 1} es demasiado larga`);
     if (scene.visual.length < 25) problems.push(`la escena ${index + 1} no tiene una descripcion visual concreta`);
-    if (destination?.id === 'fanspeliculas' && properNamesIn(plan.ideaText || '').some((name) => new RegExp(`\\b${name}\\b`, 'i').test(scene.visual))) {
-      problems.push(`el visual de la escena ${index + 1} nombra a una persona real; describe una escena anonima`);
+    // Los nombres (actores, titulos de novelas) no deben llegar al generador de imagenes: se quitan del visual
+    // en vez de rechazar el guion (rechazarlo hacia fallar casi todas las novelas).
+    if (destination?.id === 'fanspeliculas') {
+      for (const name of properNamesIn(plan.ideaText || '')) {
+        scene.visual = scene.visual.replace(new RegExp(`\\b${name}\\b`, 'giu'), '').replace(/\s{2,}/g, ' ').trim();
+      }
+      if (scene.visual.length < 25) scene.visual = `${scene.visual} escena dramatica de telenovela, personajes anonimos`.trim();
     }
   });
   return problems;
