@@ -14,3 +14,4 @@ backups/
 server.js.bak-
 node_modules/
 __pycache__/
+tools/bin/
