@@ -5931,6 +5931,18 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
   }
 }
 
+// Pedido pendiente de clips (data/alofoke-now.json, p. ej. {"minutes":15,"count":3}): se atiende apenas no haya otro video.
+const alofokeRequestPath = path.join(dataDir, 'alofoke-now.json');
+function runPendingAlofokeRequest() {
+  if (!fs.existsSync(alofokeRequestPath) || activeVideoJob || alofokeRunning || !fs.existsSync(ytDlpPath)) return false;
+  const request = readJson(alofokeRequestPath, {});
+  fs.rmSync(alofokeRequestPath, { force: true });
+  console.log(`[alofoke] pedido pendiente: ${JSON.stringify(request)}`);
+  buildAlofokeClips({ source: 'pedido', url: request.url || '', minutes: request.minutes, count: request.count })
+    .catch((error) => console.warn(`[alofoke] ${error.message}`));
+  return true;
+}
+
 // Si a la semana programada le queda un dia o menos, arranca sola la siguiente (los videos igual esperan aprobacion).
 function autoStartWeekIfNeeded() {
   if (studioSettings().autoWeek === false) return;
@@ -5953,6 +5965,7 @@ async function growthTick() {
   const state = readJson(growthStatePath, {});
   const weekday = new Date(`${localDateKey()}T12:00:00Z`).getUTCDay();
   const hour = localHour();
+  if (runPendingAlofokeRequest()) return;
   if (hour >= 9) autoStartWeekIfNeeded();
   const alofoke = alofokeSettings();
   const slot = `${localDateKey()}-${hour}`;
@@ -6883,6 +6896,8 @@ if (require.main === module) {
     for (const item of weekPlan.items) if (item.status === 'generating') item.status = 'queued';
     writeJson(weekPlanPath, weekPlan);
   }
+  // Antes que la semana (que arranca a los 2 min), un pedido pendiente de clips de Alofoke.
+  setTimeout(runPendingAlofokeRequest, 30_000);
   setTimeout(runWeekWorker, 2 * 60_000);
   setInterval(runWeekWorker, 15 * 60_000);
   setTimeout(publishDueWeekItems, 30_000);
