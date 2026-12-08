@@ -5207,7 +5207,8 @@ async function runWeekWorker() {
     for (;;) {
       const item = readWeekPlan()?.items.find((candidate) => candidate.status === 'queued');
       if (!item) break;
-      if (activeVideoJob || aiIdeasRunning) {
+      if (activeVideoJob || aiIdeasRunning || alofokeSlotDue()) {
+        startAlofokeSlotIfDue();
         await sleep(60_000);
         continue;
       }
@@ -5563,7 +5564,7 @@ const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/
 const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
 // Participantes de La Casa de Alofoke 3 (para escribir bien los nombres; se editan en el Studio).
 const alofokeDefaultParticipants = 'Alondra Carvajal, Edward Cruz, Las Mellas, Germán Gualey, Manuel Conet, Monchy Cadena, Ronny Alca, Nesi PR, Víctor Baujour, Héctor Poncelas, El Tal Bororo, Ely La Bella, Pouzi, Plací, Serpiente Venenosa, Supremo, Vanessa Valcárcel, Salma Flores, Kerry Kambell';
-const alofokeDefaults = { enabled: true, perRun: 2, minutes: 20, hours: [12, 18, 23], until: '2027-01-02', participants: alofokeDefaultParticipants };
+const alofokeDefaults = { enabled: true, perRun: 2, minutes: 20, hours: [12, 18, 23], autoApproveHours: [12, 18], autoApproveAfterHours: 2, until: '2027-01-02', participants: alofokeDefaultParticipants };
 const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
 let alofokeRunning = false;
 
@@ -5608,6 +5609,8 @@ function saveAlofokeSettings(body) {
     perRun: Math.round(Math.min(6, Math.max(1, Number(body.perRun) || current.perRun))),
     minutes: Math.round(Math.min(45, Math.max(10, Number(body.minutes) || current.minutes))),
     hours: current.hours,
+    autoApproveHours: Array.isArray(body.autoApproveHours) ? body.autoApproveHours.map(Number).filter((hour) => current.hours.includes(hour)) : current.autoApproveHours,
+    autoApproveAfterHours: current.autoApproveAfterHours,
     until: current.until,
     participants: typeof body.participants === 'string' ? body.participants.replace(/\s+/g, ' ').trim().slice(0, 1500) : current.participants,
   };
@@ -5822,6 +5825,10 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
   if (alofokeRunning) throw new Error('Ya se estan sacando clips de La Casa de Alofoke.');
   const settings = alofokeSettings();
   const wanted = Math.min(6, Math.max(1, Number(count) || settings.perRun));
+  // Tandas automaticas de las horas elegidas: se aprueban solas si nadie las rechaza en N horas.
+  const autoApprove = source === 'automatico' && (settings.autoApproveHours || []).includes(localHour());
+  const autoApproveDelay = (Number(settings.autoApproveAfterHours) || 2) * 3600_000;
+  let autoApproveAt = null;
   alofokeRunning = true;
   try {
     return await runVideoJob(source, 'Clips de La Casa de Alofoke', async () => {
@@ -5929,6 +5936,7 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
               video_url: metadata.video_url,
               description,
               quality: metadata.quality,
+              ...(autoApprove ? { autoApproveAt: (autoApproveAt = new Date(Date.now() + autoApproveDelay + 5 * 60_000).toISOString()) } : {}),
             });
             created.push({ contentId, title: moment.title, duration: clip.duration });
           } catch (error) {
@@ -5939,7 +5947,9 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
           await notifyTelegram([
             `🏠 <b>${created.length} clip${created.length > 1 ? 's' : ''} de La Casa de Alofoke</b> listos para aprobar:`,
             ...created.map((item) => `• ${escapeHtml(item.title)} (${Math.round(item.duration)} s)\n   👉 <a href="${escapeHtml(quickReviewUrl(item.contentId))}">Ver y aprobar o rechazar</a>`),
-            'Al aprobar se programa en el siguiente horario libre, solo en el Facebook de EsferaClick.',
+            autoApproveAt
+              ? `⏱️ Si no los rechazas, se aprueban solos a las ${new Date(autoApproveAt).toLocaleTimeString('es-DO', { timeZone: 'America/Santo_Domingo', hour: '2-digit', minute: '2-digit' })} y toman el siguiente horario libre (solo Facebook de EsferaClick).`
+              : 'Al aprobar se programa en el siguiente horario libre, solo en el Facebook de EsferaClick.',
           ].join('\n')).catch(() => {});
         }
         logStep(`listo: ${created.length} clips de ${moments.length} momentos elegidos`);
@@ -5995,19 +6005,49 @@ function autoStartWeekIfNeeded() {
 }
 
 // Cada 15 min: el lunes desde las 8:00 manda el informe; el domingo desde las 15:00 arma el compilado.
+// La tanda de Alofoke de esta hora, si toca y no se ha hecho. La semana le cede el turno (el chisme caduca).
+function alofokeSlotDue() {
+  const alofoke = alofokeSettings();
+  const hour = localHour();
+  const slot = `${localDateKey()}-${hour}`;
+  return alofoke.enabled && localDateKey() <= alofoke.until && alofoke.hours.includes(hour)
+    && readJson(growthStatePath, {}).lastAlofokeSlot !== slot && fs.existsSync(ytDlpPath) ? slot : null;
+}
+
+function startAlofokeSlotIfDue() {
+  const slot = alofokeSlotDue();
+  if (!slot || activeVideoJob || alofokeRunning) return false;
+  writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastAlofokeSlot: slot });
+  buildAlofokeClips({ source: 'automatico' }).catch((error) => console.warn(`[alofoke] ${error.message}`));
+  return true;
+}
+
+// Aprueba los clips cuyo plazo vencio sin rechazo, solo si queda un horario libre (maximo 5 al dia).
+async function autoApproveAlofokeClips() {
+  const due = readContentItems().filter((item) => item.destinationId === 'alofoke' && item.status === 'preview_ready'
+    && item.autoApproveAt && Date.parse(item.autoApproveAt) <= Date.now() && Date.now() - Date.parse(item.autoApproveAt) < 24 * 3600_000);
+  for (const item of due) {
+    if (!alofokeNextSlot()) return;
+    try {
+      const result = await publishGeneratedVideo(`APROBAR ${item.contentId}`, {});
+      const when = result?.facebook?.scheduled_for;
+      console.log(`[alofoke] aprobado solo: ${item.contentId}`);
+      await notifyTelegram(`✅ <b>Aprobado solo:</b> ${escapeHtml(item.title || item.contentId)}${when ? ` (sale a las ${new Date(when).toLocaleTimeString('es-DO', { timeZone: 'America/Santo_Domingo', hour: '2-digit', minute: '2-digit' })})` : ''}`).catch(() => {});
+    } catch (error) {
+      console.warn(`[alofoke] no se pudo aprobar solo ${item.contentId}: ${error.message}`);
+      upsertContentItem({ ...item, autoApproveAt: null });
+    }
+  }
+}
+
 async function growthTick() {
   const state = readJson(growthStatePath, {});
   const weekday = new Date(`${localDateKey()}T12:00:00Z`).getUTCDay();
   const hour = localHour();
   if (runPendingAlofokeRequest()) return;
   if (hour >= 9) autoStartWeekIfNeeded();
-  const alofoke = alofokeSettings();
-  const slot = `${localDateKey()}-${hour}`;
-  if (alofoke.enabled && localDateKey() <= alofoke.until && alofoke.hours.includes(hour) && state.lastAlofokeSlot !== slot
-    && !activeVideoJob && !alofokeRunning && fs.existsSync(ytDlpPath)) {
-    writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastAlofokeSlot: slot });
-    buildAlofokeClips({ source: 'automatico' }).catch((error) => console.warn(`[alofoke] ${error.message}`));
-  }
+  startAlofokeSlotIfDue();
+  await autoApproveAlofokeClips().catch((error) => console.warn(`[alofoke] ${error.message}`));
   if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
     await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
   }

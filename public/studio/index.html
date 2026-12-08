@@ -188,6 +188,7 @@ ol.steps li { margin-bottom: 4px; }
         <p class="small muted">Alofoke dio permiso público para monetizar clips del reality en Facebook, Instagram, TikTok y X hasta el 2 de enero de 2027 (en YouTube NO). Cada clip lleva gancho, intro con voz propia y subtítulos, para que Meta no lo trate como contenido copiado. Quedan en Por aprobar; al aprobar van solo al Facebook de EsferaClick.</p>
         <p class="small" id="alofokeStatus"></p>
         <label class="row" style="margin-bottom:8px"><input type="checkbox" id="alofokeAuto"> <span id="alofokeAutoLabel">Automático: sacar clips del directo varias veces al día</span></label>
+        <label class="row" style="margin-bottom:8px"><input type="checkbox" id="alofokeAutoApprove"> <span>Aprobar solos los clips de las 12:00 y las 18:00 si no los rechazo en 2 horas (los de las 23:00 los apruebo yo)</span></label>
         <div class="row" style="gap:12px;flex-wrap:wrap">
           <label class="field" style="max-width:160px"><span>Clips por tanda</span><input type="number" id="alofokeCount" min="1" max="6" step="1"></label>
           <label class="field" style="max-width:180px"><span>Minutos a grabar</span><input type="number" id="alofokeMinutes" min="10" max="45" step="5"></label>
@@ -888,12 +889,13 @@ function renderAlofoke() {
     $('#alofokeCount').value = a.perRun;
     $('#alofokeMinutes').value = a.minutes;
     $('#alofokeParticipants').value = a.participants || '';
+    $('#alofokeAutoApprove').checked = (a.autoApproveHours || []).length > 0;
   }
   if (Array.isArray(a.hours)) $('#alofokeAutoLabel').textContent = `Automático: sacar clips del directo a las ${a.hours.map((h) => `${h}:00`).join(', ')}`;
 }
 $('#alofokeSave').addEventListener('click', async () => {
   try {
-    await api('alofoke-settings', { enabled: $('#alofokeAuto').checked, perRun: Number($('#alofokeCount').value), minutes: Number($('#alofokeMinutes').value), participants: $('#alofokeParticipants').value });
+    await api('alofoke-settings', { enabled: $('#alofokeAuto').checked, perRun: Number($('#alofokeCount').value), minutes: Number($('#alofokeMinutes').value), participants: $('#alofokeParticipants').value, autoApproveHours: $('#alofokeAutoApprove').checked ? [12, 18] : [] });
     toast('Guardado.');
   } catch (error) { toast(error.message, 6000); }
 });
