@@ -776,13 +776,13 @@ function pendingPreviewForContentKey(destinationId, contentKey) {
 }
 
 function generatedVideoForContentId(contentId) {
-  return Object.keys(facebookDestinations)
+  return [...Object.keys(facebookDestinations), 'alofoke']
     .flatMap((destinationId) => generatedVideoCandidates(destinationId))
     .find((item) => item.metadata?.contentId === contentId) || null;
 }
 
 function generatedVideoForFileName(fileName) {
-  return Object.keys(facebookDestinations)
+  return [...Object.keys(facebookDestinations), 'alofoke']
     .flatMap((destinationId) => generatedVideoCandidates(destinationId))
     .find((item) => item.metadata?.fileName === fileName) || null;
 }
@@ -1156,6 +1156,10 @@ const studioSettingsDefaults = {
   // Compilado automatico de los domingos: pausado (auditoria 2026-12-07: 23 vistas, 3 % visto).
   // El boton del Studio (Canales > Rendimiento) lo sigue armando a mano.
   weeklyCompilation: false,
+  // La semana siguiente arranca sola cuando a la actual le queda un dia (los videos igual se aprueban a mano).
+  autoWeek: true,
+  // Fans Peliculas: foto real (Wikimedia Commons, licencia libre) cuando la escena nombra a un famoso.
+  realPhotos: true,
 };
 let studioSettingsCache = null;
 
@@ -2337,6 +2341,102 @@ function videoGenerationContext(destinationId, contentKey) {
   };
 }
 
+// ----- Fotos reales de famosos (2026-12-07) -----
+// En Fans Peliculas, si una escena nombra con nombre y apellido a un famoso, se usa su foto real de
+// Wikimedia Commons con licencia libre (CC0, CC BY, CC BY-SA o dominio publico) y el credito va en la descripcion.
+// Nunca se dibujan caras de famosos con IA. Los personajes (un solo nombre) siguen con imagenes de IA.
+const realPhotosCachePath = path.join(dataDir, 'real-photos-cache.json');
+const wikimediaHeaders = { 'user-agent': 'ContentCreator/1.0 (self-hosted video tool)' };
+const realPersonPattern = /\b([A-ZÁÉÍÓÚÑ][a-záéíóúñü]+(?:\s+(?:de\s+la\s+|de\s+|del\s+)?[A-ZÁÉÍÓÚÑ][a-záéíóúñü]+){1,2})\b/g;
+const showBusinessPattern = /actor|actriz|cantante|presentador|presentadora|modelo|comediante|humorista|influencer|youtuber|personalidad|periodista|productor|productora|rapero|rapera|m[uú]sico|compositor|compositora|bailar[ií]n|locutor|locutora|showman|celebridad|actress|singer|television|televisi[oó]n/i;
+// Wikimedia limita a los clientes que piden muy seguido: pausa entre consultas y un reintento.
+async function wikimediaJson(url) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, attempt ? 8000 : 1200));
+    const response = await fetch(url, { headers: wikimediaHeaders, signal: AbortSignal.timeout(20_000) });
+    const text = await response.text();
+    try { return JSON.parse(text); } catch { if (attempt) throw new Error(`Wikimedia: ${text.slice(0, 60)}`); }
+  }
+  return {};
+}
+const freeLicensePattern = /^(cc0|cc[ -]by(-sa)?([ -][\d.]+)?|public domain|pd\b|dominio p[uú]blico)/i;
+
+async function findRealPersonPhoto(name) {
+  const cache = readJson(realPhotosCachePath, {});
+  const key = normalizeContentKey(name);
+  if (key in cache && Date.now() - Date.parse(cache[key].checked_at || 0) < 30 * 86_400_000) return cache[key].photo || null;
+  let photo = null;
+  try {
+    const search = await wikimediaJson(`https://www.wikidata.org/w/api.php?${new URLSearchParams({ action: 'wbsearchentities', search: name, language: 'es', uselang: 'es', type: 'item', limit: '3', format: 'json' })}`);
+    const candidates = (search.search || []).filter((item) => normalizeContentKey(item.label || '') === key && showBusinessPattern.test(item.description || ''));
+    if (candidates.length) {
+      const entities = (await wikimediaJson(`https://www.wikidata.org/w/api.php?${new URLSearchParams({ action: 'wbgetentities', ids: candidates.map((item) => item.id).join('|'), props: 'claims', format: 'json' })}`)).entities || {};
+      for (const item of candidates) {
+        const claims = entities[item.id]?.claims || {};
+        const human = (claims.P31 || []).some((claim) => claim.mainsnak?.datavalue?.value?.id === 'Q5');
+        const file = claims.P18?.[0]?.mainsnak?.datavalue?.value;
+        if (!human || !file) continue;
+        const info = await wikimediaJson(`https://commons.wikimedia.org/w/api.php?${new URLSearchParams({ action: 'query', titles: `File:${file}`, prop: 'imageinfo', iiprop: 'url|extmetadata', iiurlwidth: '1080', format: 'json' })}`);
+        const image = Object.values(info.query?.pages || {})[0]?.imageinfo?.[0];
+        const meta = image?.extmetadata || {};
+        const license = String(meta.LicenseShortName?.value || '').trim();
+        if (!image?.thumburl || !freeLicensePattern.test(license)) continue;
+        const author = String(meta.Artist?.value || 'autor desconocido').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        photo = { name, wikidata: item.id, file, url: image.thumburl, page: image.descriptionurl, license, author };
+        break;
+      }
+    }
+  } catch (error) {
+    console.warn(`[fotos] ${name}: ${error.message}`);
+    return null;
+  }
+  writeJson(realPhotosCachePath, { ...readJson(realPhotosCachePath, {}), [key]: { photo, checked_at: new Date().toISOString() } });
+  return photo;
+}
+
+// Reemplaza la imagen de IA de hasta 2 escenas (personas distintas) por la foto real, sobre fondo difuminado.
+async function applyRealPhotos(scenes, workDir) {
+  const used = [];
+  for (const [index, scene] of scenes.entries()) {
+    if (used.length >= 2) break;
+    // "Según Daniela Romo" captura 3 palabras: se prueban tambien los tramos de 2 y 3 palabras seguidas.
+    const names = [...new Set([...String(scene.narration || '').matchAll(realPersonPattern)].flatMap((match) => {
+      const words = match[1].split(/\s+/);
+      const spans = [match[1]];
+      for (let size = 3; size >= 2; size -= 1) {
+        for (let start = 0; start + size <= words.length; start += 1) spans.push(words.slice(start, start + size).join(' '));
+      }
+      return spans.filter((span) => /^[A-ZÁÉÍÓÚÑ]/.test(span.split(/\s+/).pop()));
+    }))].filter((name) => !used.some((item) => item.name === name)).slice(0, 6);
+    for (const name of names) {
+      const photo = await findRealPersonPhoto(name);
+      if (!photo) continue;
+      try {
+        const download = await fetch(photo.url, { headers: wikimediaHeaders, signal: AbortSignal.timeout(60_000) });
+        if (!download.ok) throw new Error(`HTTP ${download.status}`);
+        const source = path.join(workDir, `real-photo-${index + 1}.jpg`);
+        fs.writeFileSync(source, Buffer.from(await download.arrayBuffer()), { mode: 0o600 });
+        const [width, height] = localVideoImageSize.split('x').map(Number);
+        fs.renameSync(scene.imagePath, scene.imagePath.replace(/\.png$/, '-ai.png'));
+        await runCommand('ffmpeg', ['-y', '-v', 'error', '-i', source, '-filter_complex',
+          `[0:v]split[a][b];[a]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=20:2,eq=brightness=-0.2[bg];`
+          + `[b]scale=${Math.round(width * 0.94)}:${Math.round(height * 0.72)}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2-40`,
+          '-frames:v', '1', scene.imagePath]);
+        fs.rmSync(source, { force: true });
+        scene.realPhoto = photo;
+        used.push(photo);
+        logStep(`escena ${index + 1}: foto real de ${name} (${photo.license}, Wikimedia Commons)`);
+        break;
+      } catch (error) {
+        logStep(`foto real de ${name} no disponible: ${error.message}`);
+        const aiPath = scene.imagePath.replace(/\.png$/, '-ai.png');
+        if (fs.existsSync(aiPath) && !fs.existsSync(scene.imagePath)) fs.renameSync(aiPath, scene.imagePath);
+      }
+    }
+  }
+  return used;
+}
+
 async function renderAutomatedVideo({
   destination,
   facebook,
@@ -2481,6 +2581,9 @@ ${buildKaraokeEvents(timedWords).join('\n')}
       scene.reviewPassed = imageReviews.some((review) => review.scene === index + 1 && review.passed);
     }
   }
+  const realPhotos = destination.id === 'fanspeliculas' && studioSettings().realPhotos !== false
+    ? await applyRealPhotos(scenes, workDir).catch((error) => { logStep(`fotos reales no disponibles: ${error.message}`); return []; })
+    : [];
   // Clips reales: la segunda toma de cada escena larga puede ser un clip de Pixabay (toma de apoyo).
   const stockClips = [];
   if (realClips && pixabayApiKey) {
@@ -2597,7 +2700,9 @@ ${buildKaraokeEvents(timedWords).join('\n')}
     title,
     hook,
     description: polishSpanishText(`${idea}\n\n${destination.caption}`)
-      + (narration.sources?.length ? `\n\nFuentes: ${[...new Set(narration.sources.map((source) => source.source))].slice(0, 4).join(', ')}` : ''),
+      + (narration.sources?.length ? `\n\nFuentes: ${[...new Set(narration.sources.map((source) => source.source))].slice(0, 4).join(', ')}` : '')
+      + (realPhotos.length ? `\n\nFotos: ${realPhotos.map((photo) => `${photo.name} por ${photo.author} (${photo.license}, Wikimedia Commons)`).join('; ')}.` : ''),
+    real_photos: realPhotos,
     pinned_comment: narration.pinnedComment || null,
     sources: narration.sources || [],
     script,
@@ -2726,7 +2831,8 @@ async function publishFacebookReel({ pageId, videoUrl, description, scheduledPub
 function facebookPageFor(destinationId) {
   const chosen = studioSettings().facebookPages?.[destinationId];
   if (chosen === '') return null;
-  const pageId = chosen || facebookDestinations[destinationId]?.pageId || null;
+  const pageId = chosen || facebookDestinations[destinationId]?.pageId
+    || (destinationId === 'alofoke' ? facebookDestinations.esferaclick.pageId : null);
   if (!pageId) return null;
   const known = Object.values(facebookDestinations).find((item) => item.pageId === pageId);
   return { pageId, pageName: known?.pageName || pageId };
@@ -5440,11 +5546,386 @@ async function buildWeeklyCompilation() {
   }
 }
 
+// ----- Clips de La Casa de Alofoke 3 (2026-12-07) -----
+// Alofoke Media Group dio permiso publico para monetizar clips del reality en Facebook, Instagram, TikTok y X
+// (NO en YouTube: es exclusivo del canal oficial) durante la temporada (23 nov 2026 - 2 ene 2027).
+// Meta castiga el contenido ajeno sin aporte, asi que cada clip lleva gancho, intro con voz propia y subtitulos.
+// Destino propio "alofoke": solo Facebook (pagina EsferaClick por defecto), nunca YouTube ni TikTok.
+const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/@AlofokeRadioShow/live';
+const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
+const alofokeDefaults = { enabled: true, perRun: 3, minutes: 20, hours: [13, 21], until: '2027-01-02' };
+const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
+let alofokeRunning = false;
+
+function alofokeSettings() {
+  return { ...alofokeDefaults, ...(readJson(studioSettingsPath, {}).alofoke || {}) };
+}
+
+function saveAlofokeSettings(body) {
+  const saved = readJson(studioSettingsPath, {});
+  const current = alofokeSettings();
+  const next = {
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : current.enabled,
+    perRun: Math.round(Math.min(6, Math.max(1, Number(body.perRun) || current.perRun))),
+    minutes: Math.round(Math.min(45, Math.max(10, Number(body.minutes) || current.minutes))),
+    hours: current.hours,
+    until: current.until,
+  };
+  writeJson(studioSettingsPath, { ...saved, alofoke: next });
+  return next;
+}
+
+// Graba un tramo del directo (o descarga un tramo de un video si se da url). Devuelve la ruta del MP4.
+async function captureAlofokeSource(workDir, { url = '', minutes = 20, startMinute = 0 } = {}) {
+  if (!fs.existsSync(ytDlpPath)) throw new Error('Falta yt-dlp en tools/bin/yt-dlp (instalalo para sacar clips).');
+  const seconds = Math.round(Math.min(45, Math.max(5, Number(minutes) || 20)) * 60);
+  const sourcePath = path.join(workDir, 'source.mp4');
+  const ytdlp = ['--js-runtimes', 'node', '--no-playlist', '--no-warnings'];
+  if (!url) {
+    const { stdout } = await runCommand(ytDlpPath, [...ytdlp, '-f', 'b[height<=720]/b', '-g', alofokeLiveUrl], { timeout: 3 * 60_000 });
+    const hls = stdout.trim().split('\n').filter(Boolean).pop();
+    if (!hls) throw new Error('No encontre el directo de La Casa de Alofoke.');
+    logStep(`grabando ${Math.round(seconds / 60)} min del directo de La Casa de Alofoke`);
+    await runCommand('ffmpeg', ['-y', '-v', 'error', '-i', hls, '-t', String(seconds), '-c', 'copy', '-bsf:a', 'aac_adtstoasc', sourcePath], { timeout: (seconds + 600) * 1000 });
+  } else {
+    const start = Math.max(0, Number(startMinute) || 0) * 60;
+    logStep(`descargando ${Math.round(seconds / 60)} min de ${url}`);
+    await runCommand(ytDlpPath, [...ytdlp, '-f', 'bv*[height<=720]+ba/b[height<=720]/b', '--merge-output-format', 'mp4',
+      '--download-sections', `*${start}-${start + seconds}`, '-o', sourcePath, url], { timeout: 40 * 60_000 });
+  }
+  if (!fs.existsSync(sourcePath) || fs.statSync(sourcePath).size < 1_000_000) throw new Error('La grabacion salio vacia.');
+  return sourcePath;
+}
+
+// Volumen por segundo (dB RMS): donde hay gritos, risas y discusiones suele estar el momento.
+async function alofokeLoudness(sourcePath) {
+  const { stdout } = await runCommand('ffmpeg', ['-v', 'error', '-i', sourcePath, '-vn', '-af',
+    'aresample=16000,asetnsamples=n=16000,astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=-',
+    '-f', 'null', '-'], { timeout: 15 * 60_000 });
+  const levels = [];
+  for (const line of stdout.split('\n')) {
+    const match = /RMS_level=(-?[\d.]+|-inf)/.exec(line);
+    if (match) levels.push(match[1] === '-inf' ? -90 : Math.max(-90, Number(match[1])));
+  }
+  return levels;
+}
+
+// Ventanas de 70 s con mas energia, sin solaparse.
+function alofokeWindows(levels, count, length = 70) {
+  const scored = [];
+  for (let start = 30; start + length <= levels.length; start += 10) {
+    const slice = levels.slice(start, start + length).sort((a, b) => b - a);
+    const loudest = slice.slice(0, Math.ceil(length * 0.3));
+    scored.push({ start, score: loudest.reduce((sum, value) => sum + value, 0) / loudest.length });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const chosen = [];
+  for (const window of scored) {
+    if (chosen.every((other) => Math.abs(other.start - window.start) >= length)) chosen.push(window);
+    if (chosen.length >= count) break;
+  }
+  return chosen.sort((a, b) => a.start - b.start).map((window) => ({ ...window, length }));
+}
+
+const alofokeClipSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    clips: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          window: { type: 'integer' },
+          start: { type: 'number' },
+          end: { type: 'number' },
+          title: { type: 'string' },
+          hook: { type: 'string' },
+          intro: { type: 'string' },
+          question: { type: 'string' },
+          sensitive: { type: 'boolean' },
+        },
+        required: ['window', 'start', 'end', 'title', 'hook', 'intro', 'question', 'sensitive'],
+      },
+    },
+  },
+  required: ['clips'],
+};
+
+async function chooseAlofokeMoments(windows, count) {
+  const blocks = windows.map((window, index) => {
+    const lines = [];
+    let current = [];
+    for (const word of window.words) {
+      current.push(word);
+      if (current.length >= 9 || /[.?!]$/.test(word.word)) {
+        lines.push(`[${current[0].start.toFixed(1)}] ${current.map((item) => item.word).join(' ')}`);
+        current = [];
+      }
+    }
+    if (current.length) lines.push(`[${current[0].start.toFixed(1)}] ${current.map((item) => item.word).join(' ')}`);
+    return `VENTANA ${index + 1} (0 a ${window.length} s):\n${lines.join('\n') || '(sin habla)'}`;
+  }).join('\n\n');
+  const prompt = [
+    'Eres editor de clips virales del reality dominicano "La Casa de Alofoke 3" para una pagina de Facebook de farandula.',
+    `Abajo hay ${windows.length} ventanas transcritas del directo (el numero entre corchetes es el segundo dentro de la ventana).`,
+    `Elige los ${count} MEJORES momentos (como mucho uno por ventana): una discusion, una confesion, una broma, una reaccion fuerte o un chisme, que se entienda SIN contexto.`,
+    'Cada momento dura entre 22 y 55 segundos: "start" es donde empieza una frase y "end" donde termina una idea (no cortes a mitad de frase).',
+    'Por cada momento escribe en espanol dominicano neutro, con tildes:',
+    '- "title": titulo del Reel, 6 a 12 palabras, concreto y fiel a lo que pasa (sin inventar).',
+    '- "hook": texto en pantalla, 4 a 8 palabras, que da ganas de ver el final.',
+    '- "intro": UNA frase de 10 a 18 palabras, narrada por la pagina, que da el contexto de lo que vas a ver (ej. "En La Casa de Alofoke se armó un lío cuando...").',
+    '- "question": una pregunta corta para que la gente comente su opinion.',
+    'Solo nombra personas cuyo nombre se oye en la transcripcion; si no, di "un participante" o "una participante".',
+    'Marca "sensitive": true si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores o insultos graves al fisico de alguien. Esos no se publican.',
+    'Si una ventana no tiene nada interesante, no la uses.',
+    blocks,
+  ].join('\n');
+  const response = await fetch(`${ollamaBaseUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: ollamaScriptModel,
+      messages: [{ role: 'user', content: prompt }],
+      format: alofokeClipSchema,
+      think: false,
+      stream: false,
+      keep_alive: 0,
+      options: { temperature: 0.3, num_predict: 2000, num_ctx: 12288 },
+    }),
+    signal: AbortSignal.timeout(6 * 60 * 1000),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`Ollama HTTP ${response.status}`);
+  return JSON.parse(payload.message?.content || '{}').clips || [];
+}
+
+// Revision visual: 3 cuadros del clip; fuera desnudez, sexo o violencia (el reality tiene momentos asi).
+async function alofokeFramesSafe(clipPath, duration, workDir, index) {
+  for (const [k, fraction] of [0.2, 0.5, 0.8].entries()) {
+    const frame = path.join(workDir, `check-${index}-${k}.jpg`);
+    await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(duration * fraction), '-i', clipPath, '-frames:v', '1', '-vf', 'scale=640:-2', frame]);
+    const review = await askLocalJson(
+      'Mira esta imagen de un reality show. ¿Muestra desnudez, ropa interior, contenido sexual, violencia fisica o sangre? Responde unsafe=true si hay cualquiera de esas cosas.',
+      { type: 'object', additionalProperties: false, properties: { unsafe: { type: 'boolean' }, reason: { type: 'string' } }, required: ['unsafe', 'reason'] },
+      [fs.readFileSync(frame).toString('base64')],
+    ).catch(() => ({ unsafe: false }));
+    fs.rmSync(frame, { force: true });
+    if (review.unsafe) return { safe: false, reason: review.reason || 'imagen no apta' };
+  }
+  return { safe: true };
+}
+
+async function renderAlofokeClip({ sourcePath, window, moment, workDir, index }) {
+  const start = window.start + moment.start;
+  const duration = Math.round((moment.end - moment.start) * 10) / 10;
+  const introPath = path.join(workDir, `intro-${index}.wav`);
+  fs.writeFileSync(introPath, (await generateSpeech(moment.intro, 'fanspeliculas', { format: 'wav', forceLocal: true })).value);
+  const introSeconds = await probeMediaDuration(introPath);
+  // Mientras habla la intro, el audio original baja; los subtitulos del clip empiezan despues.
+  const duckUntil = Math.min(duration - 3, introSeconds + 0.5);
+  const words = window.words
+    .filter((word) => word.start >= moment.start && word.end <= moment.end)
+    .map((word) => ({ ...word, start: word.start - moment.start, end: word.end - moment.start }))
+    .filter((word) => word.start >= duckUntil);
+  const assPath = path.join(workDir, `subs-${index}.ass`);
+  fs.writeFileSync(assPath, `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sub,DejaVu Sans,80,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,7,3,2,70,70,420,1
+Style: Hook,DejaVu Sans,62,&H00000000,&H000000FF,&H00FFFFFF,&H00FFFFFF,1,0,0,0,100,100,0,0,3,18,0,8,80,80,190,1
+Style: Brand,DejaVu Sans,34,&H00FFFFFF,&H000000FF,&H00000000,&H78000000,1,0,0,0,100,100,0,0,3,10,0,7,50,50,70,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 2,${secondsToAssTime(0)},${secondsToAssTime(duration)},Brand,,0,0,0,,EsferaClick
+Dialogue: 2,${secondsToAssTime(0)},${secondsToAssTime(duration)},Hook,,0,0,0,,${wrapSubtitle(assText(moment.hook), 22)}
+${buildKaraokeEvents(words).join('\n')}
+`, { mode: 0o600 });
+  const slug = `auto-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15).toLowerCase().replace(/[^a-z0-9]/g, '-')}-alofoke-${index + 1}`;
+  const generatedDir = path.join(dataDir, 'generated-videos');
+  const clipDir = path.join(generatedDir, slug);
+  fs.mkdirSync(clipDir, { recursive: true });
+  const outputName = `${slug}.mp4`;
+  const outputPath = path.join(generatedDir, outputName);
+  const filters = [
+    '[0:v]split[bgsrc][fgsrc]',
+    '[bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:2,eq=brightness=-0.25[bg]',
+    "[fgsrc]crop='min(iw,ih*4/3)':ih,scale=1080:810[fg]",
+    `[bg][fg]overlay=0:555,fps=30,format=yuv420p,ass=${assPath}[v]`,
+    `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume='if(lt(t,${duckUntil.toFixed(2)}),0.22,1)':eval=frame[orig]`,
+    '[1:a]aresample=44100,aformat=channel_layouts=stereo,adelay=300:all=1,volume=1.6[nar]',
+    '[orig][nar]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5[a]',
+  ];
+  await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(start), '-t', String(duration), '-i', sourcePath, '-i', introPath,
+    '-filter_complex', filters.join(';'), '-map', '[v]', '-map', '[a]', '-t', String(duration),
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath], { timeout: 20 * 60_000 });
+  await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(duration / 2), '-i', outputPath, '-frames:v', '1', '-vf', 'scale=540:-2', path.join(clipDir, 'scene-1.png')]);
+  return { slug, clipDir, outputName, outputPath, duration, start };
+}
+
+async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, startMinute = 0, count = null } = {}) {
+  if (alofokeRunning) throw new Error('Ya se estan sacando clips de La Casa de Alofoke.');
+  const settings = alofokeSettings();
+  const wanted = Math.min(6, Math.max(1, Number(count) || settings.perRun));
+  alofokeRunning = true;
+  try {
+    return await runVideoJob(source, 'Clips de La Casa de Alofoke', async () => {
+      const workDir = path.join(dataDir, 'alofoke-work', `${Date.now()}`);
+      fs.mkdirSync(workDir, { recursive: true });
+      try {
+        const sourcePath = await captureAlofokeSource(workDir, { url, minutes: minutes || settings.minutes, startMinute });
+        logStep('buscando los momentos con mas energia');
+        const levels = await alofokeLoudness(sourcePath);
+        // Transcribir es lento en este PC (~2 min por ventana de 70 s): solo los pedidos + 2 de reserva.
+        const windows = alofokeWindows(levels, wanted + 2);
+        if (!windows.length) throw new Error('La grabacion es muy corta para sacar clips.');
+        for (const [index, window] of windows.entries()) {
+          logStep(`transcribiendo momento ${index + 1}/${windows.length}`);
+          const wav = path.join(workDir, `window-${index}.wav`);
+          await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(window.start), '-t', String(window.length), '-i', sourcePath, '-vn', '-ac', '1', '-ar', '16000', wav]);
+          window.words = (await transcribeWordsLocal(fs.readFileSync(wav)).catch(() => []))
+            .map((word) => ({ word: String(word.word || '').trim(), start: Number(word.start), end: Number(word.end) }))
+            .filter((word) => word.word && Number.isFinite(word.start) && Number.isFinite(word.end));
+          fs.rmSync(wav, { force: true });
+        }
+        logStep('eligiendo los mejores momentos con la IA local');
+        const moments = (await chooseAlofokeMoments(windows, wanted))
+          .filter((moment) => windows[moment.window - 1] && !moment.sensitive)
+          .map((moment) => {
+            const window = windows[moment.window - 1];
+            const start = Math.max(0, Math.min(Number(moment.start) || 0, window.length - 22));
+            const end = Math.min(window.length, Math.max(start + 22, Math.min(Number(moment.end) || start + 40, start + 55)));
+            return { ...moment, window, start, end, title: polishSpanishText(moment.title), hook: polishSpanishText(moment.hook), intro: polishSpanishText(moment.intro), question: polishSpanishText(moment.question) };
+          })
+          .filter((moment) => !alofokeUnsafePattern.test(`${moment.title} ${moment.hook} ${moment.intro}`))
+          .filter((moment, index, all) => all.findIndex((other) => other.window === moment.window) === index)
+          .slice(0, wanted);
+        const created = [];
+        for (const [index, moment] of moments.entries()) {
+          try {
+            assertAllowedText(moment.title, moment.hook, moment.intro);
+            logStep(`montando clip ${index + 1}/${moments.length}: ${moment.title}`);
+            const clip = await renderAlofokeClip({ sourcePath, window: moment.window, moment, workDir, index });
+            const check = await alofokeFramesSafe(clip.outputPath, clip.duration, workDir, index);
+            if (!check.safe) {
+              logStep(`clip ${index + 1} descartado por la revision visual (${check.reason})`);
+              fs.rmSync(clip.outputPath, { force: true });
+              fs.rmSync(clip.clipDir, { recursive: true, force: true });
+              continue;
+            }
+            const contentId = contentItemId('VID');
+            const description = [
+              moment.intro,
+              '',
+              moment.question,
+              '',
+              'Clip de La Casa de Alofoke 3 (Alofoke Media Group), compartido con el permiso público del programa para usar su contenido en redes.',
+              '',
+              '#LaCasaDeAlofoke #Alofoke #Farandula #RD',
+            ].join('\n');
+            const bytes = fs.statSync(clip.outputPath).size;
+            const metadata = {
+              contentId,
+              fileName: clip.outputName,
+              video_url: `${appBaseUrl}/media/video/${clip.outputName}`,
+              title: moment.title,
+              hook: moment.hook,
+              description,
+              pinned_comment: moment.question,
+              script: `${moment.intro}\n\n${moment.window.words.filter((word) => word.start >= moment.start && word.end <= moment.end).map((word) => word.word).join(' ')}`,
+              scenes: [],
+              duration: clip.duration,
+              speech_duration: clip.duration,
+              alofoke: { source: url || alofokeLiveUrl, offsetSeconds: clip.start, intro: moment.intro },
+              destinationId: 'alofoke',
+              destination: 'La Casa de Alofoke (Facebook)',
+              idea: moment.title,
+              ideaIndex: 0,
+              contentKey: normalizeContentKey(`alofoke ${moment.title}`),
+              displayBrand: 'EsferaClick',
+              shouldPublishYouTube: false,
+              quality: { width: 1080, height: 1920, duration: clip.duration, bytes, passed: clip.duration >= 15 && bytes > 200_000 },
+              created_at: new Date().toISOString(),
+              generated_at: new Date().toISOString(),
+              test: false,
+              telegram_send_allowed: true,
+            };
+            writeJson(path.join(clip.clipDir, 'metadata.json'), metadata);
+            upsertContentItem({
+              contentId,
+              type: 'video',
+              status: 'preview_ready',
+              destinationId: 'alofoke',
+              destination: metadata.destination,
+              idea: moment.title,
+              title: moment.title,
+              contentKey: metadata.contentKey,
+              fileName: clip.outputName,
+              video_url: metadata.video_url,
+              description,
+              quality: metadata.quality,
+            });
+            created.push({ contentId, title: moment.title, duration: clip.duration });
+          } catch (error) {
+            logStep(`clip ${index + 1} fallo: ${error.message}`);
+          }
+        }
+        if (created.length) {
+          await notifyTelegram([
+            `🏠 <b>${created.length} clip${created.length > 1 ? 's' : ''} de La Casa de Alofoke</b> listos para aprobar:`,
+            ...created.map((item) => `• ${escapeHtml(item.title)} (${Math.round(item.duration)} s)`),
+            `Revísalos en ${appBaseUrl}/studio (Por aprobar). Al aprobar van solo al Facebook de EsferaClick.`,
+          ].join('\n')).catch(() => {});
+        }
+        logStep(`listo: ${created.length} clips de ${moments.length} momentos elegidos`);
+        return { ok: true, clips: created, contentId: created[0]?.contentId || null };
+      } finally {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
+    });
+  } finally {
+    alofokeRunning = false;
+  }
+}
+
+// Si a la semana programada le queda un dia o menos, arranca sola la siguiente (los videos igual esperan aprobacion).
+function autoStartWeekIfNeeded() {
+  if (studioSettings().autoWeek === false) return;
+  const plan = readWeekPlan();
+  const items = plan?.items || [];
+  if (items.some((item) => ['queued', 'generating'].includes(item.status))) return;
+  const lastDate = items.filter((item) => !['failed', 'rejected'].includes(item.status)).map((item) => item.date).sort().pop();
+  if (lastDate && lastDate > localDateKey(Date.now() + 86_400_000)) return;
+  try {
+    const result = startWeekPlan();
+    console.log(`[semana] arrancada sola: ${result.startDate} a ${result.endDate}`);
+    notifyTelegram(`📅 <b>Semana nueva en marcha</b> (${result.startDate} a ${result.endDate}): ${result.videos} videos. Te aviso cuando estén listos para aprobar en ${appBaseUrl}/studio (Semana).`).catch(() => {});
+  } catch (error) {
+    console.warn(`[semana] no arranco sola: ${error.message}`);
+  }
+}
+
 // Cada 15 min: el lunes desde las 8:00 manda el informe; el domingo desde las 15:00 arma el compilado.
 async function growthTick() {
   const state = readJson(growthStatePath, {});
   const weekday = new Date(`${localDateKey()}T12:00:00Z`).getUTCDay();
   const hour = localHour();
+  if (hour >= 9) autoStartWeekIfNeeded();
+  const alofoke = alofokeSettings();
+  const slot = `${localDateKey()}-${hour}`;
+  if (alofoke.enabled && localDateKey() <= alofoke.until && alofoke.hours.includes(hour) && state.lastAlofokeSlot !== slot
+    && !activeVideoJob && !alofokeRunning && fs.existsSync(ytDlpPath)) {
+    writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastAlofokeSlot: slot });
+    buildAlofokeClips({ source: 'automatico' }).catch((error) => console.warn(`[alofoke] ${error.message}`));
+  }
   if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
     await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
   }
@@ -5606,6 +6087,7 @@ function studioState() {
     items,
     tests,
     week: weekPlanView(),
+    alofoke: { ...alofokeSettings(), ytdlp: fs.existsSync(ytDlpPath), running: alofokeRunning },
     system: studioSystemStatus(),
   };
 }
@@ -5634,6 +6116,8 @@ async function saveStudioSettings(body) {
     voiceModel: current.voiceModel,
     voiceName: current.voiceName,
     weeklyCompilation: typeof body.weeklyCompilation === 'boolean' ? body.weeklyCompilation : Boolean(current.weeklyCompilation),
+    autoWeek: typeof body.autoWeek === 'boolean' ? body.autoWeek : current.autoWeek !== false,
+    alofoke: alofokeSettings(),
     voiceSpeed: {
       religioso: clamp(body.voiceSpeed?.religioso, 0.75, 1.2, current.voiceSpeed.religioso),
       fanspeliculas: clamp(body.voiceSpeed?.fanspeliculas, 0.75, 1.2, current.voiceSpeed.fanspeliculas),
@@ -5643,6 +6127,7 @@ async function saveStudioSettings(body) {
     scenePause: clamp(body.scenePause, 0.2, 1, current.scenePause),
     cinematicLook: body.cinematicLook === undefined ? current.cinematicLook : Boolean(body.cinematicLook),
     realClips: body.realClips === undefined ? current.realClips : Boolean(body.realClips),
+    realPhotos: body.realPhotos === undefined ? current.realPhotos !== false : Boolean(body.realPhotos),
     facebookPages: { ...current.facebookPages },
     elevenLabs: {
       enabled: body.elevenLabs?.enabled === undefined ? current.elevenLabs.enabled : Boolean(body.elevenLabs.enabled),
@@ -5831,6 +6316,16 @@ async function handleStudio(req, res, url) {
     if (route === 'performance') return json(res, 200, { ok: true, channels: await performanceSummary({ force: Boolean(body.force) }) });
     if (route === 'weekly-report') return json(res, 200, await sendWeeklyReport({ force: true }));
     if (route === 'compilation') return json(res, 200, await buildWeeklyCompilation());
+    if (route === 'alofoke-clips') {
+      if (activeVideoJob || alofokeRunning) return json(res, 409, { ok: false, error: 'Hay otro video generandose; intenta cuando termine.' });
+      if (!fs.existsSync(ytDlpPath)) return json(res, 409, { ok: false, error: 'Falta instalar yt-dlp (tools/bin/yt-dlp).' });
+      const url = String(body.url || '').trim();
+      if (url && !/^https:\/\/[\w.-]+\//.test(url)) return json(res, 400, { ok: false, error: 'Enlace no valido.' });
+      buildAlofokeClips({ source: 'studio', url, minutes: body.minutes, startMinute: body.startMinute, count: body.count })
+        .catch((error) => console.warn(`[alofoke] ${error.message}`));
+      return json(res, 200, { ok: true, started: true });
+    }
+    if (route === 'alofoke-settings') return json(res, 200, { ok: true, alofoke: saveAlofokeSettings(body) });
     if (route === 'week-cancel') return json(res, 200, cancelWeekPlan());
     if (route === 'week-retry') return json(res, 200, retryWeekItem(String(body.id || '')));
     if (route === 'week-approve') return json(res, 200, await approveWeekItem(String(body.contentId || ''), body));
@@ -6362,6 +6857,16 @@ if (require.main === module) {
 }
 
 module.exports = {
+  buildAlofokeClips,
+  alofokeLoudness,
+  chooseAlofokeMoments,
+  renderAlofokeClip,
+  alofokeFramesSafe,
+  transcribeWordsLocal,
+  alofokeWindows,
+  findRealPersonPhoto,
+  applyRealPhotos,
+  autoStartWeekIfNeeded,
   buildMultiplatformPlan,
   planWeekIdeas,
   buildWeeklyCompilation,

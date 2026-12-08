@@ -183,6 +183,19 @@ ol.steps li { margin-bottom: 4px; }
     <section id="canales">
       <div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">Dónde se publica cada video</h2><button class="btn" id="checkChannels">Comprobar conexión</button></div>
       <div id="channelsBox"><p class="muted">Comprobando…</p></div>
+      <div class="card" style="margin-top:24px" id="alofokeCard">
+        <h2>La Casa de Alofoke 3 → Facebook (EsferaClick)</h2>
+        <p class="small muted">Alofoke dio permiso público para monetizar clips del reality en Facebook, Instagram, TikTok y X hasta el 2 de enero de 2027 (en YouTube NO). Cada clip lleva gancho, intro con voz propia y subtítulos, para que Meta no lo trate como contenido copiado. Quedan en Por aprobar; al aprobar van solo al Facebook de EsferaClick.</p>
+        <p class="small" id="alofokeStatus"></p>
+        <label class="row" style="margin-bottom:8px"><input type="checkbox" id="alofokeAuto"> <span>Automático: sacar clips del directo a las 13:00 y a las 21:00</span></label>
+        <div class="row" style="gap:12px;flex-wrap:wrap">
+          <label class="field" style="max-width:160px"><span>Clips por tanda</span><input type="number" id="alofokeCount" min="1" max="6" step="1"></label>
+          <label class="field" style="max-width:180px"><span>Minutos a grabar</span><input type="number" id="alofokeMinutes" min="10" max="45" step="5"></label>
+        </div>
+        <label class="field"><span>Enlace (opcional): un video de La Casa en vez del directo</span><input type="url" id="alofokeUrl" placeholder="https://www.youtube.com/watch?v=..."></label>
+        <label class="field" style="max-width:220px"><span>Empezar en el minuto (si das enlace)</span><input type="number" id="alofokeStart" min="0" step="1" value="0"></label>
+        <div class="row"><button class="btn" id="alofokeSave">Guardar</button><button class="btn primary" id="alofokeRun">Sacar clips ahora</button></div>
+      </div>
       <div class="row" style="justify-content:space-between;margin:24px 0 12px"><h2 style="margin:0">Rendimiento (últimas 2 semanas)</h2>
         <div class="row"><button class="btn" id="perfRefresh">Actualizar</button><button class="btn" id="perfReport">Enviar informe a Telegram</button><button class="btn" id="perfCompilation">Armar compilado semanal</button></div></div>
       <p class="small muted">Los temas de cada semana replican a los mejores con títulos nuevos. Cada lunes llega el informe por Telegram y cada domingo se arma el compilado largo de Vida con Dios (cuenta horas de reproducción).</p>
@@ -216,7 +229,10 @@ ol.steps li { margin-bottom: 4px; }
           <h2 style="margin-top:20px">Realismo</h2>
           <label class="row" style="margin-bottom:8px"><input type="checkbox" id="cinematicLook"> <span>Look cine: grano, color de película y leve cámara en mano</span></label>
           <label class="row" style="margin-bottom:8px"><input type="checkbox" id="realClips"> <span>Clips reales (solo Vida con Dios): tomas de apoyo de Pixabay (manos, Biblia, luz, lugares) entre las imágenes IA</span></label>
-          <p class="small muted" style="margin-bottom:16px">Si no hay un clip que encaje, se usa la imagen IA como siempre. Prueba primero con “Generar prueba”.</p>
+          <label class="row" style="margin-bottom:8px"><input type="checkbox" id="realPhotos"> <span>Fotos reales de famosos (solo Farándula y novelas): si la escena nombra a un artista con nombre y apellido, se usa su foto de Wikimedia Commons con licencia libre (crédito en la descripción)</span></label>
+          <p class="small muted" style="margin-bottom:16px">Si no hay un clip o una foto libre que encaje, se usa la imagen IA como siempre. Nunca se dibujan caras de famosos con IA. Prueba primero con “Generar prueba”.</p>
+          <h2 style="margin-top:20px">Semana automática</h2>
+          <label class="row" style="margin-bottom:16px"><input type="checkbox" id="autoWeek"> <span>Cuando a la semana le quede un día, generar sola la siguiente (los videos igual esperan tu aprobación)</span></label>
           <h2 style="margin-top:20px">Duración de los videos</h2>
           <label class="field"><span>Vida con Dios</span><select id="fmtRel"><option value="corto">Corto 35-50 s (recomendado: se ve completo y en bucle)</option><option value="clasico">Clásico 60-90 s</option></select></label>
           <label class="field"><span>Farándula y novelas</span><select id="fmtPel"><option value="corto">Corto 40-58 s (recomendado)</option><option value="clasico">Clásico 60-90 s</option></select></label>
@@ -248,7 +264,7 @@ ol.steps li { margin-bottom: 4px; }
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const labels = { religioso: 'Vida con Dios', fanspeliculas: 'Farándula y novelas' };
+const labels = { religioso: 'Vida con Dios', fanspeliculas: 'Farándula y novelas', alofoke: 'La Casa de Alofoke' };
 const statusLabels = { scheduled: ['Programado', 'ok'], publish_failed: ['Falló la publicación', 'bad'], preview_ready: ['Por aprobar', 'warn'], published: ['Publicado', 'ok'], rejected: ['Rechazado', 'bad'], approved: ['Aprobado', 'ok'], test: ['Prueba', ''] };
 let state = null;
 let tiktokConnected = false;
@@ -794,6 +810,8 @@ async function renderSettings() {
   $('#voiceNatural').checked = s.voiceNatural;
   $('#cinematicLook').checked = Boolean(s.cinematicLook);
   $('#realClips').checked = Boolean(s.realClips);
+  $('#realPhotos').checked = s.realPhotos !== false;
+  $('#autoWeek').checked = s.autoWeek !== false;
   $('#fmtRel').value = s.videoFormat?.religioso || 'corto';
   $('#fmtPel').value = s.videoFormat?.fanspeliculas || 'corto';
   const el = s.elevenLabs || { enabled: false, perWeek: 2, destinations: ['religioso'] };
@@ -823,6 +841,8 @@ $('#saveSettings').addEventListener('click', async () => {
       voiceNatural: $('#voiceNatural').checked,
       cinematicLook: $('#cinematicLook').checked,
       realClips: $('#realClips').checked,
+      realPhotos: $('#realPhotos').checked,
+      autoWeek: $('#autoWeek').checked,
       videoFormat: { religioso: $('#fmtRel').value, fanspeliculas: $('#fmtPel').value },
       elevenLabs: {
         enabled: $('#elEnabled').checked,
@@ -855,6 +875,36 @@ $('#logoutBtn').addEventListener('click', async () => {
   showLogin();
 });
 
+function renderAlofoke() {
+  const a = state.alofoke;
+  if (!a) return;
+  $('#alofokeStatus').innerHTML = a.ytdlp
+    ? (a.running ? '<b>Sacando clips ahora…</b> mira el progreso en Generar.' : `Listo. Temporada hasta el ${esc(a.until)}.`)
+    : '<span style="color:#e5484d">Falta instalar yt-dlp en el servidor (tools/bin/yt-dlp).</span>';
+  if (!$('#alofokeCard').dataset.loaded) {
+    $('#alofokeCard').dataset.loaded = '1';
+    $('#alofokeAuto').checked = Boolean(a.enabled);
+    $('#alofokeCount').value = a.perRun;
+    $('#alofokeMinutes').value = a.minutes;
+  }
+}
+$('#alofokeSave').addEventListener('click', async () => {
+  try {
+    await api('alofoke-settings', { enabled: $('#alofokeAuto').checked, perRun: Number($('#alofokeCount').value), minutes: Number($('#alofokeMinutes').value) });
+    toast('Guardado.');
+  } catch (error) { toast(error.message, 6000); }
+});
+$('#alofokeRun').addEventListener('click', async () => {
+  const url = $('#alofokeUrl').value.trim();
+  const minutes = Number($('#alofokeMinutes').value);
+  if (!confirm(url ? `¿Sacar clips de ese video (${minutes} min desde el minuto ${$('#alofokeStart').value})?` : `¿Grabar ${minutes} min del directo y sacar clips? Tarda unos ${minutes + 15} minutos.`)) return;
+  try {
+    await api('alofoke-clips', { url, minutes, startMinute: Number($('#alofokeStart').value), count: Number($('#alofokeCount').value) });
+    toast('En marcha. Te aviso por Telegram cuando estén en Por aprobar.', 7000);
+    refresh();
+  } catch (error) { toast(error.message, 8000); }
+});
+
 function renderSystem() {
   const { gpu, disk } = state.system || {};
   const gpuPill = $('#gpuPill');
@@ -885,6 +935,7 @@ async function refresh() {
     renderVideos();
     renderWeek();
     renderSystem();
+    renderAlofoke();
     renderSettings();
   } catch (error) {
     if (!$('#login').hidden) return;
