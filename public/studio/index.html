@@ -187,11 +187,12 @@ ol.steps li { margin-bottom: 4px; }
         <h2>La Casa de Alofoke 3 → Facebook (EsferaClick)</h2>
         <p class="small muted">Alofoke dio permiso público para monetizar clips del reality en Facebook, Instagram, TikTok y X hasta el 2 de enero de 2027 (en YouTube NO). Cada clip lleva gancho, intro con voz propia y subtítulos, para que Meta no lo trate como contenido copiado. Quedan en Por aprobar; al aprobar van solo al Facebook de EsferaClick.</p>
         <p class="small" id="alofokeStatus"></p>
-        <label class="row" style="margin-bottom:8px"><input type="checkbox" id="alofokeAuto"> <span>Automático: sacar clips del directo a las 13:00 y a las 21:00</span></label>
+        <label class="row" style="margin-bottom:8px"><input type="checkbox" id="alofokeAuto"> <span id="alofokeAutoLabel">Automático: sacar clips del directo varias veces al día</span></label>
         <div class="row" style="gap:12px;flex-wrap:wrap">
           <label class="field" style="max-width:160px"><span>Clips por tanda</span><input type="number" id="alofokeCount" min="1" max="6" step="1"></label>
           <label class="field" style="max-width:180px"><span>Minutos a grabar</span><input type="number" id="alofokeMinutes" min="10" max="45" step="5"></label>
         </div>
+        <label class="field"><span>Participantes (separados por coma, para escribir bien los nombres en títulos y subtítulos)</span><textarea id="alofokeParticipants" rows="3"></textarea></label>
         <label class="field"><span>Enlace (opcional): un video de La Casa en vez del directo</span><input type="url" id="alofokeUrl" placeholder="https://www.youtube.com/watch?v=..."></label>
         <label class="field" style="max-width:220px"><span>Empezar en el minuto (si das enlace)</span><input type="number" id="alofokeStart" min="0" step="1" value="0"></label>
         <div class="row"><button class="btn" id="alofokeSave">Guardar</button><button class="btn primary" id="alofokeRun">Sacar clips ahora</button></div>
@@ -886,11 +887,13 @@ function renderAlofoke() {
     $('#alofokeAuto').checked = Boolean(a.enabled);
     $('#alofokeCount').value = a.perRun;
     $('#alofokeMinutes').value = a.minutes;
+    $('#alofokeParticipants').value = a.participants || '';
   }
+  if (Array.isArray(a.hours)) $('#alofokeAutoLabel').textContent = `Automático: sacar clips del directo a las ${a.hours.map((h) => `${h}:00`).join(', ')}`;
 }
 $('#alofokeSave').addEventListener('click', async () => {
   try {
-    await api('alofoke-settings', { enabled: $('#alofokeAuto').checked, perRun: Number($('#alofokeCount').value), minutes: Number($('#alofokeMinutes').value) });
+    await api('alofoke-settings', { enabled: $('#alofokeAuto').checked, perRun: Number($('#alofokeCount').value), minutes: Number($('#alofokeMinutes').value), participants: $('#alofokeParticipants').value });
     toast('Guardado.');
   } catch (error) { toast(error.message, 6000); }
 });

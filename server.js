@@ -1744,8 +1744,9 @@ async function upgradeVoiceWithElevenLabs(plan, destination, workDir, script, { 
   }
 }
 
-async function transcribeWordsLocal(audio) {
+async function transcribeWordsLocal(audio, prompt = '') {
   const form = new FormData();
+  if (prompt) form.append('prompt', prompt.slice(0, 600));
   form.append('file', new Blob([audio], { type: 'audio/wav' }), 'voice.wav');
   form.append('model', localSttModel);
   form.append('language', 'es');
@@ -5560,7 +5561,9 @@ async function buildWeeklyCompilation() {
 // Destino propio "alofoke": solo Facebook (pagina EsferaClick por defecto), nunca YouTube ni TikTok.
 const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/@AlofokeRadioShow/live';
 const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
-const alofokeDefaults = { enabled: true, perRun: 3, minutes: 20, hours: [13, 21], until: '2027-01-02' };
+// Participantes de La Casa de Alofoke 3 (para escribir bien los nombres; se editan en el Studio).
+const alofokeDefaultParticipants = 'Alondra Carvajal, Edward Cruz, Las Mellas, Germán Gualey, Manuel Conet, Monchy Cadena, Ronny Alca, Nesi PR, Víctor Baujour, Héctor Poncelas, El Tal Bororo, Ely La Bella, Pouzi, Plací, Serpiente Venenosa, Supremo, Vanessa Valcárcel, Salma Flores, Kerry Kambell';
+const alofokeDefaults = { enabled: true, perRun: 2, minutes: 20, hours: [12, 18, 23], until: '2027-01-02', participants: alofokeDefaultParticipants };
 const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
 let alofokeRunning = false;
 
@@ -5606,6 +5609,7 @@ function saveAlofokeSettings(body) {
     minutes: Math.round(Math.min(45, Math.max(10, Number(body.minutes) || current.minutes))),
     hours: current.hours,
     until: current.until,
+    participants: typeof body.participants === 'string' ? body.participants.replace(/\s+/g, ' ').trim().slice(0, 1500) : current.participants,
   };
   writeJson(studioSettingsPath, { ...saved, alofoke: next });
   return next;
@@ -5717,6 +5721,9 @@ async function chooseAlofokeMoments(windows, count) {
     '- "intro": UNA frase de 10 a 18 palabras, narrada por la pagina, que da el contexto de lo que vas a ver (ej. "En La Casa de Alofoke se armó un lío cuando...").',
     '- "question": una pregunta corta para que la gente comente su opinion.',
     'Solo nombra personas cuyo nombre se oye en la transcripcion; si no, di "un participante" o "una participante".',
+    'Cuando el nombre de quien habla o de quien se habla SE OYE, ponlo en el "title" y en el "hook" (la gente busca a los participantes por su nombre), escrito como en esta lista de participantes:',
+    alofokeSettings().participants || '',
+    'Si el nombre que se oye no esta en la lista, escribelo tal como se oye. Revisa la ortografia del titulo (ej. "chismoso", no "chimoso").',
     'Marca "sensitive": true si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores o insultos graves al fisico de alguien. Esos no se publican.',
     'Si una ventana no tiene nada interesante, no la uses.',
     blocks,
@@ -5833,10 +5840,11 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
           await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(window.start), '-t', String(window.length), '-i', sourcePath, '-vn', '-ac', '1', '-ar', '16000', wav]);
           // Si speaches se cae (p. ej. por memoria) espera a que vuelva y reintenta una vez.
           const audio = fs.readFileSync(wav);
-          const rawWords = await transcribeWordsLocal(audio).catch(async (error) => {
+          const namesHint = `La Casa de Alofoke. ${alofokeSettings().participants || ''}`;
+          const rawWords = await transcribeWordsLocal(audio, namesHint).catch(async (error) => {
             logStep(`transcripcion fallo (${error.message}); reintento en 30 s`);
             await new Promise((resolve) => setTimeout(resolve, 30_000));
-            return transcribeWordsLocal(audio).catch(() => []);
+            return transcribeWordsLocal(audio, namesHint).catch(() => []);
           });
           window.words = rawWords
             .map((word) => ({ word: String(word.word || '').trim(), start: Number(word.start), end: Number(word.end) }))
@@ -5930,8 +5938,8 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
         if (created.length) {
           await notifyTelegram([
             `🏠 <b>${created.length} clip${created.length > 1 ? 's' : ''} de La Casa de Alofoke</b> listos para aprobar:`,
-            ...created.map((item) => `• ${escapeHtml(item.title)} (${Math.round(item.duration)} s)`),
-            `Revísalos en ${appBaseUrl}/studio (Por aprobar). Al aprobar van solo al Facebook de EsferaClick.`,
+            ...created.map((item) => `• ${escapeHtml(item.title)} (${Math.round(item.duration)} s)\n   👉 <a href="${escapeHtml(quickReviewUrl(item.contentId))}">Ver y aprobar o rechazar</a>`),
+            'Al aprobar se programa en el siguiente horario libre, solo en el Facebook de EsferaClick.',
           ].join('\n')).catch(() => {});
         }
         logStep(`listo: ${created.length} clips de ${moments.length} momentos elegidos`);
@@ -6420,10 +6428,64 @@ async function handleStudio(req, res, url) {
   }
 }
 
+// Enlace firmado de Telegram para revisar un clip y aprobarlo o rechazarlo desde el movil, sin entrar al Studio.
+// Abrir el enlace (o la vista previa de Telegram) solo muestra la pagina; aprobar exige pulsar el boton (POST).
+function quickReviewSig(contentId, exp) {
+  return crypto.createHmac('sha256', `quick:${internalToken}:${studioPassword}`).update(`${contentId}:${exp}`).digest('hex').slice(0, 32);
+}
+
+function quickReviewUrl(contentId) {
+  const exp = Math.floor(Date.now() / 1000) + 3 * 86_400;
+  return `${appBaseUrl}/q/${encodeURIComponent(contentId)}?e=${exp}&s=${quickReviewSig(contentId, exp)}`;
+}
+
+function quickReviewPage(title, body) {
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escapeHtml(title)}</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#111;color:#eee;max-width:480px;margin:auto}video{width:100%;max-height:70vh;border-radius:8px;background:#000}h1{font-size:18px}form{display:inline}button{font-size:18px;padding:12px 22px;border:0;border-radius:8px;margin:12px 8px 0 0}.ok{background:#1db954;color:#fff}.no{background:#444;color:#fff}p{line-height:1.4}</style></head><body>${body}</body></html>`;
+}
+
+async function handleQuickReview(req, res, url) {
+  const contentId = decodeURIComponent(url.pathname.slice(3));
+  const exp = Number(url.searchParams.get('e'));
+  const sig = String(url.searchParams.get('s') || '');
+  const expected = quickReviewSig(contentId, exp);
+  const valid = internalToken && sig.length === expected.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  if (!valid || !(exp * 1000 > Date.now())) return send(res, 403, quickReviewPage('Enlace vencido', '<h1>Enlace vencido o no válido</h1><p>Revisa el clip en el Studio.</p>'), 'text/html; charset=utf-8');
+  const item = findContentItem(contentId);
+  const generated = generatedVideoForContentId(contentId);
+  if (!item || !generated) return send(res, 404, quickReviewPage('No existe', '<h1>Ese clip ya no existe</h1>'), 'text/html; charset=utf-8');
+  const video = generated.metadata || {};
+  const title = video.title || video.idea || contentId;
+  if (req.method === 'POST') {
+    const form = new URLSearchParams(await new Promise((resolve) => { let data = ''; req.on('data', (chunk) => { data += chunk; if (data.length > 2000) req.destroy(); }); req.on('end', () => resolve(data)); }));
+    const action = form.get('action');
+    try {
+      if (action === 'approve') {
+        const result = await publishGeneratedVideo(`APROBAR ${contentId}`, {});
+        const when = result?.facebook?.scheduled_for || result?.publish_result?.facebook?.scheduled_for;
+        const msg = result.ok === false ? `No se pudo publicar: ${escapeHtml(result.error || 'sin detalle')}` : (when ? `Programado para ${escapeHtml(new Date(when).toLocaleString('es-DO', { timeZone: 'America/Santo_Domingo', weekday: 'long', hour: '2-digit', minute: '2-digit' }))}.` : 'Publicado.');
+        return send(res, 200, quickReviewPage('Aprobado', `<h1>✅ ${escapeHtml(title)}</h1><p>${msg}</p>`), 'text/html; charset=utf-8');
+      }
+      if (action === 'reject') {
+        rejectContent(`RECHAZAR ${contentId}`);
+        return send(res, 200, quickReviewPage('Rechazado', `<h1>❌ Rechazado</h1><p>${escapeHtml(title)}</p>`), 'text/html; charset=utf-8');
+      }
+    } catch (error) {
+      return send(res, 409, quickReviewPage('Error', `<h1>No se pudo</h1><p>${escapeHtml(error.message)}</p>`), 'text/html; charset=utf-8');
+    }
+  }
+  const status = item.status || '';
+  const buttons = status === 'preview_ready'
+    ? `<form method="post"><input type="hidden" name="action" value="approve"><button class="ok">✅ Aprobar</button></form><form method="post"><input type="hidden" name="action" value="reject"><button class="no">❌ Rechazar</button></form>`
+    : `<p>Este clip ya está en estado <b>${escapeHtml(status)}</b>.</p>`;
+  return send(res, 200, quickReviewPage(title, `<h1>${escapeHtml(title)}</h1><video src="${escapeHtml(video.video_url)}" controls playsinline preload="metadata"></video><p>${escapeHtml(String(video.description || '').split('\n')[0])}</p>${buttons}`), 'text/html; charset=utf-8');
+}
+
 async function handle(req, res) {
   try {
     const url = new URL(req.url, appBaseUrl);
     if (url.pathname.startsWith('/api/studio/')) return await handleStudio(req, res, url);
+    if (url.pathname.startsWith('/q/')) return await handleQuickReview(req, res, url);
     if (url.pathname === '/youtube/start') {
       if (!clientId || !clientSecret) return send(res, 500, 'YouTube OAuth is not configured');
       const channelKey = resolveYouTubeChannelKey(url.searchParams.get('channel'));
