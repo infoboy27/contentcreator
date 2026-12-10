@@ -5564,7 +5564,7 @@ const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/
 const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
 // Participantes de La Casa de Alofoke 3 (para escribir bien los nombres; se editan en el Studio).
 const alofokeDefaultParticipants = 'Alondra Carvajal, Edward Cruz, Las Mellas, Germán Gualey, Manuel Conet, Monchy Cadena, Ronny Alca, Nesi PR, Víctor Baujour, Héctor Poncelas, El Tal Bororo, Ely La Bella, Pouzi, Plací, Serpiente Venenosa, Supremo, Vanessa Valcárcel, Salma Flores, Kerry Kambell';
-const alofokeDefaults = { enabled: true, perRun: 2, minutes: 30, hours: [12, 18, 23], autoApproveHours: [12, 18, 23], autoApproveAfterHours: 2, introVoice: false, until: '2027-01-02', participants: alofokeDefaultParticipants };
+const alofokeDefaults = { enabled: true, perRun: 3, minutes: 30, hours: [12, 18, 23], autoApproveHours: [12, 18, 23], autoApproveAfterHours: 2, introVoice: false, until: '2027-01-02', participants: alofokeDefaultParticipants };
 const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
 let alofokeRunning = false;
 
@@ -5574,7 +5574,7 @@ function alofokeSettings() {
 
 // Meta mide espectadores unicos en 28 dias: mejor varios Reels repartidos en el dia que todos juntos.
 // Horarios en hora de RD; minimo 2 h entre clips. Si no hay hueco en 24 h, sale de inmediato (el chisme caduca).
-const alofokeSlots = ['10:00', '13:00', '16:00', '19:00', '21:30'];
+const alofokeSlots = ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00', '22:00'];
 function alofokeNextSlot(now = Date.now()) {
   const taken = readContentItems()
     .filter((item) => item.destinationId === 'alofoke')
@@ -6056,7 +6056,7 @@ function alofokeWatchdog() {
   ].join('\n')).catch(() => {});
 }
 
-// Aprueba los clips cuyo plazo vencio sin rechazo, solo si queda un horario libre (maximo 5 al dia).
+// Aprueba los clips cuyo plazo vencio sin rechazo, solo si queda un horario libre (maximo 8 al dia).
 async function autoApproveAlofokeClips() {
   const due = readContentItems().filter((item) => item.destinationId === 'alofoke' && item.status === 'preview_ready'
     && item.autoApproveAt && Date.parse(item.autoApproveAt) <= Date.now() && Date.now() - Date.parse(item.autoApproveAt) < 24 * 3600_000);
