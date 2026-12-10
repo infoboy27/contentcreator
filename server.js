@@ -6018,8 +6018,37 @@ function startAlofokeSlotIfDue() {
   const slot = alofokeSlotDue();
   if (!slot || activeVideoJob || alofokeRunning) return false;
   writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastAlofokeSlot: slot });
-  buildAlofokeClips({ source: 'automatico' }).catch((error) => console.warn(`[alofoke] ${error.message}`));
+  const remember = (problem) => writeJson(growthStatePath, { ...readJson(growthStatePath, {}), lastAlofokeProblem: problem ? `${slot}: ${problem}` : null });
+  buildAlofokeClips({ source: 'automatico' })
+    .then((result) => remember(result?.clips?.length ? null : 'la tanda termino sin clips'))
+    .catch((error) => { console.warn(`[alofoke] ${error.message}`); remember(error.message); });
   return true;
+}
+
+// Vigia: si pasan 24 h sin ningun clip nuevo de Alofoke, avisa por Telegram (maximo un aviso cada 24 h).
+// Si el PC estuvo apagado no puede avisar en ese momento: avisa al volver a encender.
+function alofokeWatchdog() {
+  const alofoke = alofokeSettings();
+  if (!alofoke.enabled || localDateKey() > alofoke.until) return;
+  const lastClip = Math.max(0, ...readContentItems()
+    .filter((item) => item.destinationId === 'alofoke')
+    .map((item) => Date.parse(item.created_at || '') || 0));
+  const state = readJson(growthStatePath, {});
+  const now = Date.now();
+  if (now - lastClip < 24 * 3600_000 || now - (Date.parse(state.lastAlofokeAlertAt || '') || 0) < 24 * 3600_000) return;
+  const hoursAgo = lastClip ? Math.round((now - lastClip) / 3600_000) : null;
+  const upHours = Math.round(os.uptime() / 3600);
+  const reasons = [];
+  if (!fs.existsSync(ytDlpPath)) reasons.push('falta yt-dlp en tools/bin/yt-dlp');
+  if (upHours < hoursAgo) reasons.push(`el PC lleva solo ${upHours} h encendido (estuvo apagado)`);
+  if (state.lastAlofokeProblem) reasons.push(`ultimo error: ${state.lastAlofokeProblem}`);
+  if (alofokeRunning) reasons.push('ahora mismo hay una tanda en curso');
+  writeJson(growthStatePath, { ...state, lastAlofokeAlertAt: new Date(now).toISOString() });
+  notifyTelegram([
+    `⚠️ <b>Alofoke: ${hoursAgo ? `${hoursAgo} h` : 'mucho tiempo'} sin clips nuevos</b>`,
+    reasons.length ? reasons.map((reason) => `• ${escapeHtml(reason)}`).join('\n') : '• No encontre la causa: revisa Studio → Canales.',
+    `Proximas tandas: ${alofoke.hours.map((hour) => `${hour}:00`).join(', ')} (hora RD). El permiso de clips vence el ${alofoke.until}.`,
+  ].join('\n')).catch(() => {});
 }
 
 // Aprueba los clips cuyo plazo vencio sin rechazo, solo si queda un horario libre (maximo 5 al dia).
@@ -6047,6 +6076,7 @@ async function growthTick() {
   if (runPendingAlofokeRequest()) return;
   if (hour >= 9) autoStartWeekIfNeeded();
   startAlofokeSlotIfDue();
+  try { alofokeWatchdog(); } catch (error) { console.warn(`[alofoke] vigia: ${error.message}`); }
   await autoApproveAlofokeClips().catch((error) => console.warn(`[alofoke] ${error.message}`));
   if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
     await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
