@@ -5564,7 +5564,7 @@ const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/
 const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
 // Participantes de La Casa de Alofoke 3 (para escribir bien los nombres; se editan en el Studio).
 const alofokeDefaultParticipants = 'Alondra Carvajal, Edward Cruz, Las Mellas, Germán Gualey, Manuel Conet, Monchy Cadena, Ronny Alca, Nesi PR, Víctor Baujour, Héctor Poncelas, El Tal Bororo, Ely La Bella, Pouzi, Plací, Serpiente Venenosa, Supremo, Vanessa Valcárcel, Salma Flores, Kerry Kambell';
-const alofokeDefaults = { enabled: true, perRun: 2, minutes: 20, hours: [12, 18, 23], autoApproveHours: [12, 18], autoApproveAfterHours: 2, until: '2027-01-02', participants: alofokeDefaultParticipants };
+const alofokeDefaults = { enabled: true, perRun: 2, minutes: 30, hours: [12, 18, 23], autoApproveHours: [12, 18, 23], autoApproveAfterHours: 2, introVoice: false, until: '2027-01-02', participants: alofokeDefaultParticipants };
 const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
 let alofokeRunning = false;
 
@@ -5611,6 +5611,7 @@ function saveAlofokeSettings(body) {
     hours: current.hours,
     autoApproveHours: Array.isArray(body.autoApproveHours) ? body.autoApproveHours.map(Number).filter((hour) => current.hours.includes(hour)) : current.autoApproveHours,
     autoApproveAfterHours: current.autoApproveAfterHours,
+    introVoice: typeof body.introVoice === 'boolean' ? body.introVoice : current.introVoice,
     until: current.until,
     participants: typeof body.participants === 'string' ? body.participants.replace(/\s+/g, ' ').trim().slice(0, 1500) : current.participants,
   };
@@ -5769,11 +5770,13 @@ async function alofokeFramesSafe(clipPath, duration, workDir, index) {
 async function renderAlofokeClip({ sourcePath, window, moment, workDir, index }) {
   const start = window.start + moment.start;
   const duration = Math.round((moment.end - moment.start) * 10) / 10;
+  // Voz en off de la intro (ajuste alofoke.introVoice). Sin ella el clip va con su audio original y subtitulos desde el inicio.
+  const withVoice = Boolean(alofokeSettings().introVoice);
   const introPath = path.join(workDir, `intro-${index}.wav`);
-  fs.writeFileSync(introPath, (await generateSpeech(moment.intro, 'fanspeliculas', { format: 'wav', forceLocal: true })).value);
-  const introSeconds = await probeMediaDuration(introPath);
+  if (withVoice) fs.writeFileSync(introPath, (await generateSpeech(moment.intro, 'fanspeliculas', { format: 'wav', forceLocal: true })).value);
+  const introSeconds = withVoice ? await probeMediaDuration(introPath) : 0;
   // Mientras habla la intro, el audio original baja; los subtitulos del clip empiezan despues.
-  const duckUntil = Math.min(duration - 3, introSeconds + 0.5);
+  const duckUntil = withVoice ? Math.min(duration - 3, introSeconds + 0.5) : 0;
   const words = window.words
     .filter((word) => word.start >= moment.start && word.end <= moment.end)
     .map((word) => ({ ...word, start: word.start - moment.start, end: word.end - moment.start }))
@@ -5810,11 +5813,13 @@ ${buildKaraokeEvents(words).join('\n')}
     // Cuadro completo 16:9: las tomas de La Casa son planos abiertos con mucha gente (un recorte dejaria fuera a los de los bordes).
     '[fgsrc]scale=1080:608[fg]',
     `[bg][fg]overlay=0:656,fps=30,format=yuv420p,ass=${assPath}[v]`,
-    `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume='if(lt(t,${duckUntil.toFixed(2)}),0.22,1)':eval=frame[orig]`,
-    '[1:a]aresample=44100,aformat=channel_layouts=stereo,adelay=300:all=1,volume=1.6[nar]',
-    '[orig][nar]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5[a]',
+    ...(withVoice ? [
+      `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume='if(lt(t,${duckUntil.toFixed(2)}),0.22,1)':eval=frame[orig]`,
+      '[1:a]aresample=44100,aformat=channel_layouts=stereo,adelay=300:all=1,volume=1.6[nar]',
+      '[orig][nar]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5[a]',
+    ] : ['[0:a]aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-14:TP=-1.5[a]']),
   ];
-  await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(start), '-t', String(duration), '-i', sourcePath, '-i', introPath,
+  await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(start), '-t', String(duration), '-i', sourcePath, ...(withVoice ? ['-i', introPath] : []),
     '-filter_complex', filters.join(';'), '-map', '[v]', '-map', '[a]', '-t', String(duration),
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath], { timeout: 20 * 60_000 });
   await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(duration / 2), '-i', outputPath, '-frames:v', '1', '-vf', 'scale=540:-2', path.join(clipDir, 'scene-1.png')]);
