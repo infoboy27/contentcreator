@@ -6187,7 +6187,7 @@ async function facebookMonetizationStats(pageKey, pageId) {
   const manual = readJson(monetizationPath, {}).manual?.[pageKey] || null;
   const unique = payload.insights?.page_total_media_view_unique ?? null;
   const earnings = Array.isArray(payload.insights?.content_monetization_earnings)
-    ? payload.insights.content_monetization_earnings.reduce((sum, item) => sum + Number(item.value?.amount ?? item.value ?? 0), 0) : null;
+    ? payload.insights.content_monetization_earnings.reduce((sum, item) => sum + (item.value?.microAmount != null ? Number(item.value.microAmount) / 1e6 : Number(item.value?.amount ?? item.value ?? 0)), 0) : null;
   return {
     platform: 'facebook',
     pageKey,
