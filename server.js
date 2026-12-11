@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
 const { execFile } = require('child_process');
+const { ensureFaithfulAlofokeCopy } = require('./tools/alofoke-copy.js');
 
 const publicDir = path.join(__dirname, 'public');
 const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -5725,7 +5726,8 @@ async function chooseAlofokeMoments(windows, count) {
     '- "intro": UNA frase de 10 a 18 palabras, narrada por la pagina, que da el contexto de lo que vas a ver (ej. "En La Casa de Alofoke se armó un lío cuando...").',
     '- "question": una pregunta corta para que la gente comente su opinion.',
     'Solo nombra personas cuyo nombre se oye en la transcripcion; si no, di "un participante" o "una participante".',
-    'Cuando el nombre de quien habla o de quien se habla SE OYE, ponlo en el "title" y en el "hook" (la gente busca a los participantes por su nombre), escrito como en esta lista de participantes:',
+    'Describe SOLO lo que se dice en la transcripcion: no inventes acciones, objetos, lugares ni motivos.',
+    'Si el nombre de quien habla o de quien se habla aparece ESCRITO en la transcripcion de ese momento, ponlo en el "title" (la gente busca a los participantes por su nombre), escrito como en esta lista; si no aparece, NO pongas ningun nombre:',
     alofokeSettings().participants || '',
     'Si el nombre que se oye no esta en la lista, escribelo tal como se oye. Revisa la ortografia del titulo (ej. "chismoso", no "chimoso").',
     'Marca "sensitive": true si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores o insultos graves al fisico de alguien. Esos no se publican.',
@@ -5880,6 +5882,15 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
         const created = [];
         for (const [index, moment] of moments.entries()) {
           try {
+            // Barandas: el titulo y la intro deben salir de lo que se dice en el clip (el 9B inventa nombres y hechos).
+            const clipText = moment.window.words.filter((word) => word.start >= moment.start && word.end <= moment.end).map((word) => word.word).join(' ');
+            const faithful = await ensureFaithfulAlofokeCopy(moment, clipText, {
+              askJson: askLocalJson,
+              polish: polishSpanishText,
+              participants: alofokeSettings().participants || '',
+              log: logStep,
+            });
+            Object.assign(moment, { title: faithful.title, hook: faithful.hook, intro: faithful.intro, question: faithful.question, copySource: faithful.source });
             assertAllowedText(moment.title, moment.hook, moment.intro);
             logStep(`montando clip ${index + 1}/${moments.length}: ${moment.title}`);
             const clip = await renderAlofokeClip({ sourcePath, window: moment.window, moment, workDir, index });
@@ -5913,7 +5924,7 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
               scenes: [],
               duration: clip.duration,
               speech_duration: clip.duration,
-              alofoke: { source: url || alofokeLiveUrl, offsetSeconds: clip.start, intro: moment.intro },
+              alofoke: { source: url || alofokeLiveUrl, offsetSeconds: clip.start, intro: moment.intro, copySource: moment.copySource },
               destinationId: 'alofoke',
               destination: 'La Casa de Alofoke (Facebook)',
               idea: moment.title,
@@ -7079,6 +7090,8 @@ module.exports = {
   transcribeWordsLocal,
   alofokeWindows,
   alofokeSentenceEnd,
+  askLocalJson,
+  polishSpanishText,
   findRealPersonPhoto,
   applyRealPhotos,
   autoStartWeekIfNeeded,
