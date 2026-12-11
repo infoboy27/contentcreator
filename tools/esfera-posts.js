@@ -247,6 +247,77 @@ function nextTruco(used = []) {
   return (fresh.length ? fresh : bank)[0];
 }
 
+// ---------- Vida con Dios: versiculo de la manana y oracion de la noche ----------
+function serifText(x, y, value, opts = {}) {
+  return text(x, y, value, opts).replace('{\\an', '{\\fnDejaVu Serif\\an');
+}
+
+function versiculoCard(verse, outPath, colorIndex = 0) {
+  const palettes = [['#0f3d3e', '#f3e3b5'], ['#3b2f5c', '#f6d9a8'], ['#1f3a5f', '#f7dfa0'], ['#4a2c2a', '#f4d8a8']];
+  const [background, accent] = palettes[colorIndex % palettes.length];
+  const lines = wrap(verse.text, verse.text.length > 150 ? 30 : 24).slice(0, 9);
+  const size = lines.length > 6 ? 54 : lines.length > 4 ? 62 : 72;
+  const lineH = size * 1.3;
+  const top = Math.max(300, (H - lines.length * lineH) / 2 - 20);
+  const events = [
+    text(W / 2, 120, 'VERSÍCULO DEL DÍA', { size: 40, bold: true, align: 8, color: accent }),
+    rect(W / 2 - 60, 190, 120, 4, accent),
+    ...lines.map((line, index) => serifText(W / 2, top + index * lineH, line, { size, align: 8 })),
+    text(W / 2, top + lines.length * lineH + 40, `${verse.ref} (RVR1960)`, { size: 40, bold: true, align: 8, color: accent }),
+    text(W / 2, H - 110, 'Vida con Dios', { size: 40, bold: true, align: 8, color: accent }),
+  ];
+  return renderCard(events, background, outPath);
+}
+
+function oracionCard(prayer, outPath) {
+  const lines = wrap(prayer, 30).slice(0, 10);
+  const size = lines.length > 8 ? 48 : 54;
+  const lineH = size * 1.38;
+  const top = Math.max(290, (H - lines.length * lineH) / 2);
+  const stars = [[120, 90], [930, 140], [260, 220], [800, 60], [990, 300], [60, 330], [540, 70]]
+    .map(([x, y]) => text(x, y, '✦', { size: 26, color: '#c9d6ff', align: 5 }));
+  const events = [
+    ...stars,
+    text(W / 2, 140, 'ORACIÓN DE LA NOCHE', { size: 44, bold: true, align: 8, color: '#ffe8a3' }),
+    rect(W / 2 - 60, 210, 120, 4, '#ffe8a3'),
+    ...lines.map((line, index) => serifText(W / 2, top + index * lineH, line, { size, align: 8 })),
+    text(W / 2, H - 110, 'Vida con Dios', { size: 40, bold: true, align: 8, color: '#ffe8a3' }),
+  ];
+  return renderCard(events, '#101a3a', outPath);
+}
+
+function loadVerses() {
+  return JSON.parse(fs.readFileSync(path.join(__dirname, 'versiculos.json'), 'utf8'));
+}
+
+function verseFor(dateKey, used = []) {
+  const data = loadVerses();
+  const special = data.special?.[dateKey.slice(5)];
+  if (special) {
+    const verse = [...(data.specialVerses || []), ...data.verses].find((item) => item.ref === special);
+    if (verse) return verse;
+  }
+  const fresh = data.verses.filter((item) => !used.includes(item.ref));
+  return (fresh.length ? fresh : data.verses)[seedOf(dateKey) % (fresh.length || data.verses.length)];
+}
+
+function prayerFor(dateKey, used = []) {
+  const prayers = JSON.parse(fs.readFileSync(path.join(__dirname, 'oraciones-noche.json'), 'utf8'));
+  const fresh = prayers.filter((item) => !used.includes(item.slice(0, 40)));
+  return (fresh.length ? fresh : prayers)[0];
+}
+
+function versiculoCaption(verse, seed) {
+  const line = pick(['Que esta palabra te acompañe hoy. 🙏', 'Guárdala en tu corazón durante el día. 🙏', 'Una palabra para empezar el día con fe. 🙏', 'Léela despacio y deja que te hable. 🙏'], seed);
+  const question = pick(['¿Qué te dice este versículo hoy?', '¿A quién le hace falta leer esto hoy?', '¿Cuál es tu versículo favorito?'], seed + 1);
+  return `"${verse.text}"\n— ${verse.ref} (RVR1960)\n\n${line}\n\n${question}\n\n#VersiculoDelDia #PalabraDeDios #VidaConDios`;
+}
+
+function oracionCaption(prayer, seed) {
+  const question = pick(['¿Por quién quieres que oremos esta noche?', 'Si tienes una petición, cuéntanos y oramos contigo.', '¿Qué le quieres entregar a Dios esta noche?'], seed);
+  return `🌙 Oración de la noche\n\n${prayer}\n\n${question}\n\n#OracionDeLaNoche #Fe #VidaConDios`;
+}
+
 // ---------- textos ----------
 function pick(list, seed) {
   return list[Math.abs(seed) % list.length];
@@ -376,6 +447,12 @@ async function generateQuestions({ ollamaBaseUrl, model, themes, context = '', r
 }
 
 module.exports = {
+  versiculoCard,
+  oracionCard,
+  verseFor,
+  prayerFor,
+  versiculoCaption,
+  oracionCaption,
   trucoCard,
   trucoCaption,
   nextTruco,
