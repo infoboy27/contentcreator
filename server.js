@@ -5573,7 +5573,7 @@ const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/
 const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
 // Participantes de La Casa de Alofoke 3 (para escribir bien los nombres; se editan en el Studio).
 const alofokeDefaultParticipants = 'Alondra Carvajal, Edward Cruz, Las Mellas, Germán Gualey, Manuel Conet, Monchy Cadena, Ronny Alca, Nesi PR, Víctor Baujour, Héctor Poncelas, El Tal Bororo, Ely La Bella, Pouzi, Plací, Serpiente Venenosa, Supremo, Vanessa Valcárcel, Salma Flores, Kerry Kambell';
-const alofokeDefaults = { enabled: true, perRun: 3, minutes: 30, hours: [12, 18, 23], autoApproveHours: [12, 18, 23], autoApproveAfterHours: 2, introVoice: true, until: '2027-01-02', participants: alofokeDefaultParticipants };
+const alofokeDefaults = { enabled: true, perRun: 3, minutes: 30, hours: [10, 13, 16, 19, 22], autoApproveHours: [10, 13, 16, 19, 22], autoApproveAfterHours: 2, introVoice: true, until: '2027-01-02', participants: alofokeDefaultParticipants };
 const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
 let alofokeRunning = false;
 
