@@ -2809,7 +2809,9 @@ ${buildKaraokeEvents(timedWords).join('\n')}
   return result;
 }
 
-async function publishFacebookReel({ pageId, videoUrl, description, scheduledPublishTime = null }) {
+// aiGenerated: Meta exige la etiqueta "Hecho con IA" en video realista hecho con IA; sin ella deja de recomendar el Reel.
+// Todo lo nuestro es IA salvo los clips de Alofoke (video real).
+async function publishFacebookReel({ pageId, videoUrl, description, scheduledPublishTime = null, aiGenerated = true }) {
   if (!facebookPublishingEnabled) {
     return { skipped: true, reason: 'Facebook deshabilitado temporalmente.' };
   }
@@ -2821,7 +2823,7 @@ async function publishFacebookReel({ pageId, videoUrl, description, scheduledPub
         'content-type': 'application/json',
         'x-internal-token': internalToken,
       },
-      body: JSON.stringify({ pageId, videoUrl: String(videoUrl || '').replace(appBaseUrl, facebookVideoBaseUrl), description, scheduledPublishTime }),
+      body: JSON.stringify({ pageId, videoUrl: String(videoUrl || '').replace(appBaseUrl, facebookVideoBaseUrl), description, scheduledPublishTime, aiGenerated }),
       signal: AbortSignal.timeout(10 * 60 * 1000),
     });
     const payload = await response.json().catch(() => ({}));
@@ -5598,6 +5600,7 @@ async function publishAlofokeReel(video, page) {
     videoUrl: video.video_url,
     description: video.description,
     scheduledPublishTime: slot ? Math.floor(slot / 1000) : null,
+    aiGenerated: false,
   });
   return slot && result.ok ? { ...result, scheduled_for: new Date(slot).toISOString() } : result;
 }
