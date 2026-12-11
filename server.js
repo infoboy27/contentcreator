@@ -6124,6 +6124,140 @@ async function autoApproveAlofokeClips() {
   }
 }
 
+// ---------- Posts de foto diarios de EsferaClick: LIDOM + "La pregunta del dia" (tools/esfera-posts.js) ----------
+const esferaPostsPath = path.join(dataDir, 'esfera-posts.json');
+const esferaDefaults = { enabled: true, results: '08:30', preview: '16:30', questions: ['11:00', '20:00'] };
+let esferaRunning = false;
+
+function esferaSettings() {
+  return { ...esferaDefaults, ...(studioSettings().esferaPosts || {}) };
+}
+
+async function publishFacebookPhoto({ pageId, imageUrl, caption, scheduledPublishTime = null }) {
+  const response = await fetch(`${facebookRewardsBaseUrl}/internal/contentcreator/facebook-photo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-internal-token': internalToken },
+    body: JSON.stringify({ pageId, imageUrl, caption, scheduledPublishTime }),
+    signal: AbortSignal.timeout(2 * 60_000),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.ok === false) throw new Error(payload.error || `Facebook foto HTTP ${response.status}`);
+  return payload;
+}
+
+function esferaQuestionThemes(dateKey) {
+  const [, month, day] = dateKey.split('-').map(Number);
+  const christmas = (month === 12 && day >= 1) || (month === 1 && day <= 6);
+  const first = christmas ? 'navidad' : 'dominicana';
+  const second = dateKey <= (alofokeSettings().until || '2027-01-02') ? 'alofoke' : (day % 2 ? 'novelas' : 'pelota');
+  return [first, second];
+}
+
+function esferaAlofokeContext() {
+  const dir = path.join(dataDir, 'generated-videos');
+  const titles = [];
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).filter((item) => /alofoke-\d+$/.test(item)).sort().slice(-10) : []) {
+    const metadata = readJson(path.join(dir, name, 'metadata.json'), null);
+    if (metadata?.title) titles.push(`- Momento reciente: ${metadata.title}`);
+  }
+  const participants = String(alofokeSettings().participants || '').trim();
+  return [participants ? `Participantes de La Casa de Alofoke 3: ${participants}` : '', ...titles].filter(Boolean).join('\n');
+}
+
+async function esferaPostsTick({ force = false } = {}) {
+  const settings = esferaSettings();
+  if ((!settings.enabled && !force) || esferaRunning || !facebookPublishingEnabled) return null;
+  const pageId = facebookDestinations.esferaclick?.pageId;
+  if (!pageId) return null;
+  const esfera = require('/app/tools/esfera-posts.js');
+  esferaRunning = true;
+  const state = readJson(esferaPostsPath, { days: {}, questions: [] });
+  const today = localDateKey();
+  const yesterday = localDateKey(Date.now() - 86_400_000);
+  const day = state.days[today] || (state.days[today] = {});
+  const save = () => {
+    for (const key of Object.keys(state.days)) if (key < localDateKey(Date.now() - 30 * 86_400_000)) delete state.days[key];
+    state.questions = (state.questions || []).slice(-80);
+    writeJson(esferaPostsPath, state);
+  };
+  const slots = [
+    { key: 'lidom-resultados', time: settings.results },
+    { key: 'lidom-hoy', time: settings.preview },
+    ...settings.questions.map((time, index) => ({ key: `pregunta-${index + 1}`, time, index })),
+  ];
+  const done = [];
+  try {
+    for (const slot of slots) {
+      if (day[slot.key]?.ok || day[slot.key]?.skipped) continue;
+      const at = Date.parse(`${today}T${slot.time}:00${localUtcOffset}`);
+      if (Date.now() > at + 3 * 3600_000) { day[slot.key] = { skipped: true, reason: 'PC apagado a esa hora' }; continue; }
+      const scheduledPublishTime = at - Date.now() > 15 * 60_000 ? Math.floor(at / 1000) : null;
+      const imageName = `esfera-${today}-${slot.key}.png`;
+      const imagePath = path.join(dataDir, 'generated-post-images', imageName);
+      fs.mkdirSync(path.dirname(imagePath), { recursive: true });
+      let caption = '';
+      let label = '';
+      try {
+        if (slot.key === 'lidom-resultados') {
+          const games = await esfera.lidomGames(yesterday);
+          if (!games.length) { day[slot.key] = { skipped: true, reason: 'sin juegos anoche' }; continue; }
+          if (games.some((game) => !game.final && !game.postponed)) continue; // aun no terminan: se reintenta
+          if (!games.some((game) => game.final)) { day[slot.key] = { skipped: true, reason: 'juegos pospuestos' }; continue; }
+          const standings = games.every((game) => game.regular) ? await esfera.lidomStandings(yesterday) : null;
+          esfera.resultsCard(yesterday, games.filter((game) => game.final), standings, imagePath);
+          caption = esfera.resultsCaption(yesterday, games, standings);
+          label = 'Resultados LIDOM';
+        } else if (slot.key === 'lidom-hoy') {
+          const games = (await esfera.lidomGames(today)).filter((game) => !game.final && !game.postponed);
+          if (!games.length) { day[slot.key] = { skipped: true, reason: 'hoy no hay juegos' }; continue; }
+          const standings = games.every((game) => game.regular) ? await esfera.lidomStandings(today) : null;
+          esfera.previewCard(today, games, standings, imagePath);
+          caption = esfera.previewCaption(today, games);
+          label = 'Hoy hay pelota';
+        } else {
+          if (!day.questions) {
+            if (activeVideoJob || alofokeRunning) continue; // la GPU esta ocupada: se reintenta en 15 min
+            const themes = esferaQuestionThemes(today);
+            const items = await esfera.generateQuestions({
+              ollamaBaseUrl, model: ollamaScriptModel, themes,
+              context: themes.includes('alofoke') ? esferaAlofokeContext() : '',
+              recent: state.questions || [],
+            });
+            const used = new Set();
+            const chosen = themes.map((theme) => {
+              const item = items.find((other) => other.theme === theme && !used.has(other)) || items.find((other) => !used.has(other));
+              if (item) used.add(item);
+              return item;
+            });
+            if (chosen.some((item) => !item)) throw new Error('la IA no dio preguntas validas');
+            day.questions = chosen;
+            save();
+          }
+          const item = day.questions[slot.index];
+          esfera.questionCard(item.question, 'La pregunta del día', imagePath, Number(today.slice(8)) * 2 + slot.index);
+          caption = `${item.question}\n\n${item.caption}`;
+          label = `Pregunta: ${item.question}`;
+        }
+        const result = await publishFacebookPhoto({ pageId, imageUrl: `${facebookVideoBaseUrl}/media/post-image/${imageName}`, caption, scheduledPublishTime });
+        day[slot.key] = { ok: true, id: result.response?.id || result.response?.post_id || null, scheduled_for: new Date(scheduledPublishTime ? at : Date.now()).toISOString(), label };
+        if (slot.key.startsWith('pregunta')) state.questions = [...(state.questions || []), day.questions[slot.index].question];
+        done.push(`• ${slot.time} ${escapeHtml(label)}`);
+      } catch (error) {
+        day[slot.key] = { ...(day[slot.key] || {}), error: error.message, tries: (day[slot.key]?.tries || 0) + 1 };
+        if (day[slot.key].tries >= 4) day[slot.key].skipped = true;
+        console.warn(`[esfera] ${slot.key}: ${error.message}`);
+      }
+      save();
+    }
+  } finally {
+    esferaRunning = false;
+  }
+  if (done.length) {
+    await notifyTelegram(`📸 <b>EsferaClick: posts de foto programados</b>\n${done.join('\n')}`).catch(() => {});
+  }
+  return state.days[today];
+}
+
 async function growthTick() {
   const state = readJson(growthStatePath, {});
   const weekday = new Date(`${localDateKey()}T12:00:00Z`).getUTCDay();
@@ -6133,6 +6267,7 @@ async function growthTick() {
   startAlofokeSlotIfDue();
   try { alofokeWatchdog(); } catch (error) { console.warn(`[alofoke] vigia: ${error.message}`); }
   await autoApproveAlofokeClips().catch((error) => console.warn(`[alofoke] ${error.message}`));
+  if (hour >= 6) await esferaPostsTick().catch((error) => console.warn(`[esfera] ${error.message}`));
   if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
     await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
   }
@@ -7120,6 +7255,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  esferaPostsTick,
   buildAlofokeClips,
   alofokeIntroVoice,
   generateElevenLabsSpeech,
