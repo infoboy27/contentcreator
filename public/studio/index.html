@@ -102,6 +102,17 @@ summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .alert { border-radius: 10px; padding: 10px 12px; font-size: 14px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); border: 1px solid color-mix(in srgb, var(--bad) 35%, var(--line)); }
 .alert.warn { background: color-mix(in srgb, var(--warn) 12%, var(--panel)); border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
 .alert.ok { background: color-mix(in srgb, var(--ok) 12%, var(--panel)); border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
+.mreq { margin: 10px 0 12px; }
+.mreq .top { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
+.mreq .top b { font-variant-numeric: tabular-nums; }
+.mreq .progress { height: 8px; margin: 6px 0 0; }
+.mreq.done .progress > div { background: var(--ok); }
+.mor { font-size: 12px; color: var(--muted); text-align: center; margin: -4px 0; }
+.mtier { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 14px 0 2px; }
+.mpace { font-size: 13px; background: var(--panel-2); border-radius: 10px; padding: 8px 10px; margin-top: 10px; }
+.mbadge { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: var(--chip); }
+.mbadge.ok { background: color-mix(in srgb, var(--ok) 18%, var(--panel)); color: var(--ok); }
+.spark { width: 100%; height: 36px; display: block; margin-top: 8px; }
 .channels { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 16px; }
 .week { display: grid; gap: 10px; }
 .wday { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
@@ -141,6 +152,7 @@ ol.steps li { margin-bottom: 4px; }
       <button data-tab="aprobar">Por aprobar <span class="count" id="pendingCount" hidden></span></button>
       <button data-tab="historial">Historial</button>
       <button data-tab="pruebas">Pruebas</button>
+      <button data-tab="monetizacion">Monetización</button>
       <button data-tab="canales">Canales <span class="count" id="channelAlert" hidden>!</span></button>
       <button data-tab="ajustes">Ajustes</button>
     </nav>
@@ -180,6 +192,13 @@ ol.steps li { margin-bottom: 4px; }
     <section id="aprobar"><div class="videos" id="pendingList"></div></section>
     <section id="historial"><div class="videos" id="historyList"></div></section>
     <section id="pruebas"><div class="videos" id="testList"></div></section>
+    <section id="monetizacion">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">Camino a monetizar</h2>
+        <div class="row"><span class="small muted" id="monUpdated"></span><button class="btn" id="monRefresh">Actualizar</button></div></div>
+      <p class="small muted">Requisitos de cada plataforma (diciembre 2026). Se guarda un registro diario para ver la tendencia. Las cifras de YouTube vienen de YouTube Analytics; las de Facebook, de la API de Meta.</p>
+      <div id="monBox" class="channels"><p class="muted">Cargando…</p></div>
+    </section>
+
     <section id="canales">
       <div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">Dónde se publica cada video</h2><button class="btn" id="checkChannels">Comprobar conexión</button></div>
       <div id="channelsBox"><p class="muted">Comprobando…</p></div>
@@ -333,11 +352,105 @@ $('#themeBtn').addEventListener('click', () => {
   storage('cc-theme', next);
 });
 
+const nf = (value) => (value == null ? '—' : Number(value).toLocaleString('es-DO'));
+
+function monReq(label, value, goal, unit = '') {
+  const pct = goal ? Math.min(100, (Number(value) || 0) / goal * 100) : 0;
+  const done = (Number(value) || 0) >= goal;
+  return `<div class="mreq ${done ? 'done' : ''}"><div class="top"><span>${done ? '✅ ' : ''}${esc(label)}</span><b>${nf(value)} / ${nf(goal)}${unit}</b></div><div class="progress"><div style="width:${pct.toFixed(1)}%"></div></div></div>`;
+}
+
+function monSpark(history, key, field) {
+  const points = history.map((row) => row.values?.[key]?.[field]).filter((value) => value != null);
+  if (points.length < 2) return '<div class="small muted" style="margin-top:8px">La tendencia aparece después de unos días de registro.</div>';
+  const max = Math.max(...points, 1);
+  const min = Math.min(...points, 0);
+  const coords = points.map((value, index) => `${(index / (points.length - 1) * 100).toFixed(1)},${(34 - (value - min) / (max - min || 1) * 30).toFixed(1)}`).join(' ');
+  return `<svg class="spark" viewBox="0 0 100 36" preserveAspectRatio="none"><polyline points="${coords}" fill="none" stroke="var(--accent)" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+function monYoutube(item, goals, history) {
+  const g = goals.youtube;
+  const monetized = item.revenue28 != null && item.revenue28 > 0;
+  const okInicial = item.subs >= g.inicial.subs && (item.watchHours >= g.inicial.watchHours || item.shortsViews90 >= g.inicial.shortsViews);
+  const okCompleto = item.subs >= g.completo.subs && (item.watchHours >= g.completo.watchHours || item.shortsViews90 >= g.completo.shortsViews);
+  const badge = monetized ? '<span class="mbadge ok">Monetizando</span>' : okCompleto ? '<span class="mbadge ok">Cumple: solicita YPP</span>' : okInicial ? '<span class="mbadge ok">Cumple nivel inicial</span>' : '<span class="mbadge">En camino</span>';
+  const perDay = Math.round((item.views28 || 0) / 28);
+  const needInicial = Math.ceil(g.inicial.shortsViews / 90);
+  return `<div class="card">
+    <div class="row" style="justify-content:space-between"><h3 style="margin:0">▶️ ${esc(item.name)}</h3>${badge}</div>
+    <div class="small muted">YouTube</div>
+    ${monetized ? `<div class="mpace">💰 Ingresos estimados (28 días): <b>US$ ${Number(item.revenue28).toFixed(2)}</b></div>` : ''}
+    <div class="mtier">${esc(g.inicial.label)}</div>
+    ${monReq('Suscriptores', item.subs, g.inicial.subs)}
+    ${monReq('Videos subidos (90 días)', item.uploads90 === '50+' ? 50 : item.uploads90, g.inicial.uploads90)}
+    ${monReq('Vistas de Shorts (90 días)', item.shortsViews90, g.inicial.shortsViews)}
+    <div class="mor">o</div>
+    ${monReq('Horas de videos largos (12 meses)', item.watchHours, g.inicial.watchHours, ' h')}
+    <div class="mtier">${esc(g.completo.label)}</div>
+    ${monReq('Suscriptores', item.subs, g.completo.subs)}
+    ${monReq('Vistas de Shorts (90 días)', item.shortsViews90, g.completo.shortsViews)}
+    <div class="mor">o</div>
+    ${monReq('Horas de videos largos (12 meses)', item.watchHours, g.completo.watchHours, ' h')}
+    <div class="mpace">Ritmo: <b>${nf(perDay)}</b> vistas/día · Para el nivel inicial por Shorts hacen falta ~<b>${nf(needInicial)}</b>/día sostenidas 90 días.</div>
+    ${monSpark(history, item.destinationId, 'shortsViews90')}
+    ${item.revenueError && !monetized ? `<div class="small muted" style="margin-top:6px">Ingresos: ${esc(item.revenueError)}.</div>` : ''}
+  </div>`;
+}
+
+function monFacebook(item, goals, history) {
+  const g = goals.facebook;
+  const unique = item.uniqueViewers28;
+  const monetized = item.earnings != null && item.earnings > 0;
+  const ok = item.followers >= g.followers && unique != null && unique >= g.uniqueViewers28;
+  const badge = monetized ? '<span class="mbadge ok">Monetizando</span>' : ok ? '<span class="mbadge ok">Cumple: en lista de espera</span>' : '<span class="mbadge">En camino</span>';
+  const views = item.reels28?.views || 0;
+  return `<div class="card">
+    <div class="row" style="justify-content:space-between"><h3 style="margin:0">📘 ${esc(item.name)}</h3>${badge}</div>
+    <div class="small muted">Facebook · ${esc(item.category || '')}</div>
+    ${monetized ? `<div class="mpace">💰 Ganancias aproximadas: <b>US$ ${Number(item.earnings).toFixed(2)}</b></div>` : ''}
+    <div class="mtier">${esc(g.label)}</div>
+    ${monReq('Seguidores', item.followers, g.followers)}
+    ${unique != null ? monReq(`Personas únicas (28 días)${item.uniqueSource && item.uniqueSource !== 'api' ? ' · ' + item.uniqueSource : ''}`, unique, g.uniqueViewers28) : monReq('Vistas de Reels (28 días, aproximado)', views, g.uniqueViewers28)}
+    ${monReq('Reels publicados (28 días)', item.reels28?.count, g.reels90)}
+    <div class="mpace">Ritmo de Reels: <b>${nf(Math.round(views / 28))}</b> vistas/día · Meta: ~<b>${nf(Math.ceil(g.uniqueViewers28 / 28))}</b> personas distintas/día.</div>
+    ${monSpark(history, 'fb-' + item.pageKey, unique != null ? 'uniqueViewers28' : 'reelViews28')}
+    ${item.insightsMissing ? `<details style="margin-top:10px"><summary>Sin datos de personas únicas: cómo activarlos</summary>
+      <p class="small">Opción automática: entra a <b>facebookrewards.jfmcss.com/facebook</b> → Conectar Facebook y acepta el permiso de estadísticas (read_insights).</p>
+      <p class="small">Mientras tanto, cópialos del Panel profesional:</p>
+      <div class="row"><input type="text" placeholder="Personas únicas 28 d" data-mon-unique="${esc(item.pageKey)}" style="max-width:190px"><input type="text" placeholder="Ganancias US$" data-mon-earn="${esc(item.pageKey)}" style="max-width:150px"><button class="btn" data-mon-save="${esc(item.pageKey)}">Guardar</button></div>
+    </details>` : ''}
+  </div>`;
+}
+
+async function loadMonetization(force = false) {
+  $('#monBox').innerHTML = '<p class="muted">Consultando YouTube y Facebook…</p>';
+  try {
+    const data = await api(`monetization${force ? '?force=1' : ''}`);
+    $('#monUpdated').textContent = `Actualizado ${new Date(data.updated_at).toLocaleString('es', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}`;
+    $('#monBox').innerHTML = data.channels.map((item) => item.error
+      ? `<div class="card"><h3 style="margin:0">${esc(item.name || item.destinationId || item.pageKey)}</h3><p class="small" style="color:var(--bad)">${esc(item.error)}</p></div>`
+      : item.platform === 'youtube' ? monYoutube(item, data.goals, data.history) : monFacebook(item, data.goals, data.history)).join('');
+  } catch (error) {
+    $('#monBox').innerHTML = `<p style="color:var(--bad)">${esc(error.message)}</p>`;
+  }
+}
+$('#monRefresh').addEventListener('click', () => loadMonetization(true));
+$('#monBox').addEventListener('click', async (event) => {
+  const key = event.target.dataset?.monSave;
+  if (!key) return;
+  try {
+    await api('monetization-manual', { pageKey: key, uniqueViewers28: $(`[data-mon-unique="${key}"]`).value, earnings: $(`[data-mon-earn="${key}"]`).value });
+    loadMonetization(true);
+  } catch (error) { toast(error.message); }
+});
+
 function selectTab(tab) {
   $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   $$('main section').forEach((s) => s.classList.toggle('on', s.id === tab));
   storage('cc-tab', tab);
   if (tab === 'canales' || tab === 'ajustes') loadChannels();
+  if (tab === 'monetizacion') loadMonetization();
   if (tab === 'canales' && !$('#perfBox').dataset.loaded) { $('#perfBox').dataset.loaded = '1'; loadPerformance(); }
 }
 $('#tabs').addEventListener('click', (event) => {

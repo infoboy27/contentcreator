@@ -6124,6 +6124,119 @@ async function autoApproveAlofokeClips() {
   }
 }
 
+// ---------- Panel de monetizacion (Studio → Monetización) ----------
+const monetizationPath = path.join(dataDir, 'monetization.json');
+// Requisitos (dic 2026). YouTube: nivel inicial (fan funding) y completo (anuncios). Facebook: Content Monetization.
+const monetizationGoals = {
+  youtube: {
+    inicial: { label: 'Nivel inicial (membresías, Super Thanks)', subs: 500, uploads90: 3, watchHours: 3000, shortsViews: 3_000_000 },
+    completo: { label: 'Completo (anuncios)', subs: 1000, watchHours: 4000, shortsViews: 10_000_000 },
+  },
+  facebook: { label: 'Monetización de contenido', followers: 10_000, uniqueViewers28: 150_000, reels90: 3 },
+};
+
+async function youtubeMonetizationStats(destinationId) {
+  const channelKey = destinationChannelKeys[destinationId];
+  const tokenFile = youtubeTokenPathForChannel(channelKey);
+  const { access_token: accessToken } = await refreshAccessToken(readJson(tokenFile), tokenFile);
+  const channel = (await googleGet('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true', accessToken)).items?.[0];
+  if (!channel) throw new Error('No se encontro el canal.');
+  const byType = async (days) => {
+    const params = new URLSearchParams({ ids: 'channel==MINE', startDate: dateDaysAgo(days), endDate: dateDaysAgo(0), metrics: 'views,estimatedMinutesWatched', dimensions: 'creatorContentType' });
+    const rows = (await googleGet(`https://youtubeanalytics.googleapis.com/v2/reports?${params}`, accessToken)).rows || [];
+    if (process.env.DEBUG_MONETIZATION) console.log('[monetizacion]', destinationId, days, JSON.stringify(rows));
+    return Object.fromEntries(rows.map(([type, views, minutes]) => [String(type).toLowerCase().replace(/[^a-z]/g, ''), { views, minutes }]));
+  };
+  const last90 = await byType(90);
+  const last365 = await byType(365);
+  const last28 = await byType(28);
+  // Horas validas: videos largos y directos (los Shorts no cuentan).
+  const watchHours = Math.round(['videoondemand', 'livestream'].reduce((sum, type) => sum + (last365[type]?.minutes || 0), 0) / 60);
+  let uploads90 = 0;
+  const uploads = await googleGet(`https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${channel.contentDetails.relatedPlaylists.uploads}`, accessToken);
+  for (const item of uploads.items || []) if (Date.now() - Date.parse(item.contentDetails.videoPublishedAt) <= 90 * 86_400_000) uploads90 += 1;
+  let revenue28 = null;
+  let revenueError = null;
+  try {
+    const params = new URLSearchParams({ ids: 'channel==MINE', startDate: dateDaysAgo(28), endDate: dateDaysAgo(0), metrics: 'estimatedRevenue' });
+    revenue28 = (await googleGet(`https://youtubeanalytics.googleapis.com/v2/reports?${params}`, accessToken)).rows?.[0]?.[0] ?? 0;
+  } catch (error) {
+    revenueError = /403|insufficient|forbidden/i.test(error.message) ? 'sin permiso de ingresos (se activa al reconectar el canal cuando esté monetizado)' : error.message;
+  }
+  return {
+    platform: 'youtube',
+    destinationId,
+    name: channel.snippet?.title || channelKey,
+    subs: Number(channel.statistics?.subscriberCount || 0),
+    shortsViews90: last90.shorts?.views || 0,
+    views28: Object.values(last28).reduce((sum, row) => sum + row.views, 0),
+    watchHours,
+    uploads90: uploads90 >= 50 ? '50+' : uploads90,
+    revenue28,
+    revenueError,
+  };
+}
+
+async function facebookMonetizationStats(pageKey, pageId) {
+  const response = await fetch(`${facebookRewardsBaseUrl}/internal/contentcreator/facebook-metrics?pageId=${encodeURIComponent(pageId)}`, {
+    headers: { 'x-internal-token': internalToken },
+    signal: AbortSignal.timeout(60_000),
+  });
+  const payload = await response.json();
+  if (!payload.ok) throw new Error(payload.error || 'facebook-metrics fallo');
+  const manual = readJson(monetizationPath, {}).manual?.[pageKey] || null;
+  const unique = payload.insights?.page_total_media_view_unique ?? null;
+  const earnings = Array.isArray(payload.insights?.content_monetization_earnings)
+    ? payload.insights.content_monetization_earnings.reduce((sum, item) => sum + Number(item.value?.amount ?? item.value ?? 0), 0) : null;
+  return {
+    platform: 'facebook',
+    pageKey,
+    name: payload.name,
+    category: payload.category,
+    followers: payload.followers,
+    reels28: payload.reels28,
+    uniqueViewers28: unique ?? manual?.uniqueViewers28 ?? null,
+    uniqueSource: unique != null ? 'api' : manual?.uniqueViewers28 != null ? `manual (${manual.date})` : null,
+    earnings: earnings || manual?.earnings || null,
+    insightsMissing: unique == null,
+  };
+}
+
+async function monetizationDashboard({ force = false } = {}) {
+  const stored = readJson(monetizationPath, {});
+  if (!force && stored.current && Date.now() - Date.parse(stored.current.updated_at) < 3 * 3600_000) return { ...stored.current, goals: monetizationGoals, history: stored.history || [] };
+  const channels = [];
+  for (const destinationId of Object.keys(destinationChannelKeys)) {
+    try { channels.push(await youtubeMonetizationStats(destinationId)); } catch (error) { channels.push({ platform: 'youtube', destinationId, error: error.message }); }
+  }
+  for (const [pageKey, pageId] of [['esferaclick', esferaPageId('esferaclick')], ['religioso', esferaPageId('religioso')]]) {
+    if (!pageId) continue;
+    try { channels.push(await facebookMonetizationStats(pageKey, pageId)); } catch (error) { channels.push({ platform: 'facebook', pageKey, error: error.message }); }
+  }
+  const current = { updated_at: new Date().toISOString(), channels };
+  const latest = readJson(monetizationPath, {});
+  const history = (latest.history || []).filter((row) => row.date !== localDateKey());
+  history.push({
+    date: localDateKey(),
+    values: Object.fromEntries(channels.filter((item) => !item.error).map((item) => [item.destinationId || `fb-${item.pageKey}`, item.platform === 'youtube'
+      ? { subs: item.subs, shortsViews90: item.shortsViews90, watchHours: item.watchHours }
+      : { followers: item.followers, reelViews28: item.reels28?.views, uniqueViewers28: item.uniqueViewers28 }])),
+  });
+  writeJson(monetizationPath, { ...latest, current, history: history.slice(-400) });
+  return { ...current, goals: monetizationGoals, history: history.slice(-400) };
+}
+
+function saveMonetizationManual(body) {
+  const stored = readJson(monetizationPath, {});
+  const pageKey = ['esferaclick', 'religioso'].includes(body.pageKey) ? body.pageKey : null;
+  if (!pageKey) throw new Error('Página no válida.');
+  const number = (value) => (value === '' || value == null ? null : Math.max(0, Number(String(value).replace(/[^\d.]/g, '')) || 0));
+  stored.manual = { ...(stored.manual || {}), [pageKey]: { uniqueViewers28: number(body.uniqueViewers28), earnings: number(body.earnings), date: localDateKey() } };
+  if (stored.current) stored.current.updated_at = new Date(0).toISOString(); // fuerza recalculo
+  writeJson(monetizationPath, stored);
+  return { ok: true };
+}
+
 // ---------- Posts de foto diarios de EsferaClick: LIDOM + "La pregunta del dia" (tools/esfera-posts.js) ----------
 const esferaPostsPath = path.join(dataDir, 'esfera-posts.json');
 const esferaDefaults = { enabled: true, results: '08:30', preview: '16:30', questions: ['11:00', '20:00'], truco: '14:00', versiculo: '06:30', oracion: '21:30' };
@@ -6311,6 +6424,10 @@ async function growthTick() {
   try { alofokeWatchdog(); } catch (error) { console.warn(`[alofoke] vigia: ${error.message}`); }
   await autoApproveAlofokeClips().catch((error) => console.warn(`[alofoke] ${error.message}`));
   if (hour >= 6) await esferaPostsTick().catch((error) => console.warn(`[esfera] ${error.message}`));
+  // Registro diario del panel de monetizacion (tendencia).
+  if (hour >= 7 && (readJson(monetizationPath, {}).history || []).at(-1)?.date !== localDateKey() && !activeVideoJob) {
+    await monetizationDashboard({ force: true }).catch((error) => console.warn(`[monetizacion] ${error.message}`));
+  }
   if (weekday === 1 && hour >= 8 && state.lastReportWeek !== localWeekKey()) {
     await sendWeeklyReport().catch((error) => console.warn(`[informe] ${error.message}`));
   }
@@ -6676,6 +6793,7 @@ async function handleStudio(req, res, url) {
     if (route === 'state' && req.method === 'GET') return json(res, 200, studioState());
     if (route === 'voices' && req.method === 'GET') return json(res, 200, { ok: true, voices: await studioVoiceModels() });
     if (route === 'channels' && req.method === 'GET') return json(res, 200, { ok: true, channels: await studioChannels() });
+    if (route === 'monetization' && req.method === 'GET') return json(res, 200, { ok: true, ...(await monetizationDashboard({ force: url.searchParams.get('force') === '1' })) });
     if (route === 'media' && req.method === 'GET') {
       const file = studioMediaFile(url.searchParams.get('kind'), url.searchParams.get('name'));
       if (!file) return send(res, 404, 'Not found');
@@ -6697,6 +6815,7 @@ async function handleStudio(req, res, url) {
       return json(res, tiktok.ok ? 200 : 409, { ok: Boolean(tiktok.ok), tiktok, error: tiktok.error || tiktok.reason });
     }
     if (route === 'reject') return json(res, 200, rejectContent(`RECHAZAR ${String(body.contentId || '')}`));
+    if (route === 'monetization-manual') return json(res, 200, saveMonetizationManual(body));
     if (route === 'week-start') return json(res, 200, startWeekPlan());
     if (route === 'performance') return json(res, 200, { ok: true, channels: await performanceSummary({ force: Boolean(body.force) }) });
     if (route === 'weekly-report') return json(res, 200, await sendWeeklyReport({ force: true }));
@@ -6803,6 +6922,7 @@ async function handle(req, res) {
           'profile',
           'https://www.googleapis.com/auth/youtube.readonly',
           'https://www.googleapis.com/auth/yt-analytics.readonly',
+          'https://www.googleapis.com/auth/yt-analytics-monetary.readonly',
           'https://www.googleapis.com/auth/youtube.upload',
         ].join(' '),
         access_type: 'offline',
@@ -7298,6 +7418,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  monetizationDashboard,
   esferaPostsTick,
   buildAlofokeClips,
   alofokeIntroVoice,
