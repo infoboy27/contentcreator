@@ -98,6 +98,17 @@ function pickAlofokeQuote(clipText) {
   return best.sentence.replace(/^[¿¡]?/, (mark) => mark).replace(/[.,;:]+$/, '');
 }
 
+// Palabrotas: Meta muestra menos los textos vulgares. Se suavizan con un asterisco en la primera vocal
+// ("está todo c*gado"), sin cambiar el sentido ni romper la fidelidad a la transcripcion.
+// Solo afecta los textos de la IA (titulo, texto en pantalla, intro, pregunta), no los subtitulos del audio.
+const PROFANITY = /(?<![\p{L}*])(?:cag(?:a|á|o|ó|ue|ué|ar|ad|ao|ón|on)\p{L}*|mierd\p{L}*|coño\p{L}*|caraj\p{L}*|cabr[oó]n\p{L}*|put[ao]s?|putic\p{L}*|hijuep\p{L}*|pendej\p{L}*|verg(?:a|as|ón|on|uer\p{L}*)|mamagu\p{L}*|mamañ\p{L}*|ñema\p{L}*|sing(?:a|as|ar|ado|ada|ao|ó|ue|uen|ando)|ching\p{L}*|maric[oó]n\p{L}*|jod(?:a|as|e|er|es|ido|ida|idos|idas|ió|ó|ón|on|ienda)|culo|culos|culito)(?!\p{L})/giu;
+function softenProfanity(text) {
+  return String(text || '').replace(PROFANITY, (word) => word.replace(/^(\p{L}[^aeiouáéíóú]*)([aeiouáéíóú])/iu, '$1*'));
+}
+function softenCopy(copy) {
+  return { ...copy, title: softenProfanity(copy.title), hook: softenProfanity(copy.hook), intro: softenProfanity(copy.intro), question: softenProfanity(copy.question) };
+}
+
 function quoteFallbackCopy(clipText, hook) {
   const quote = pickAlofokeQuote(clipText);
   const hookOk = hook && namesIn(hook).every((name) => heard(name, tokens(clipText)));
@@ -143,7 +154,7 @@ const copySchema = {
 
 // askJson(prompt, schema) -> objeto. polish(text) -> texto corregido.
 // Devuelve { title, hook, intro, question, source: 'original'|'rewrite'|'quote', problems }.
-async function ensureFaithfulAlofokeCopy(moment, clipText, { askJson, polish = (value) => value, participants = '', log = () => {} } = {}) {
+async function faithfulAlofokeCopy(moment, clipText, { askJson, polish = (value) => value, participants = '', log = () => {} } = {}) {
   const original = { title: moment.title, hook: moment.hook, intro: moment.intro, question: moment.question };
   if (!String(clipText || '').trim()) return { ...original, source: 'original', problems: ['sin transcripcion'] };
   const first = checkAlofokeCopy(original, clipText);
@@ -166,4 +177,8 @@ async function ensureFaithfulAlofokeCopy(moment, clipText, { askJson, polish = (
   return { ...quoteFallbackCopy(clipText, original.hook), source: 'quote', problems: first.problems };
 }
 
-module.exports = { checkAlofokeCopy, ensureFaithfulAlofokeCopy, pickAlofokeQuote, quoteFallbackCopy, namesIn, supportRatio, tokens };
+async function ensureFaithfulAlofokeCopy(moment, clipText, options = {}) {
+  return softenCopy(await faithfulAlofokeCopy(moment, clipText, options));
+}
+
+module.exports = { softenProfanity, checkAlofokeCopy, ensureFaithfulAlofokeCopy, pickAlofokeQuote, quoteFallbackCopy, namesIn, supportRatio, tokens };
