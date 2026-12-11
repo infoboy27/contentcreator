@@ -212,6 +212,41 @@ function questionCard(question, label, outPath, colorIndex = 0) {
   return renderCard(events, background, outPath);
 }
 
+function trucoCard(truco, outPath) {
+  const events = [
+    rect(0, 0, W, 200, '#6d3b1f'),
+    rect(0, 200, W, 8, '#e0a040'),
+    text(W / 2, 40, 'TRUCO DE LA ABUELA', { size: 60, bold: true, align: 8, color: '#fff4e0' }),
+    text(W / 2, 122, 'Lo que siempre funcionó en casa', { size: 32, align: 8, color: '#f3d6a8' }),
+  ];
+  const titleLines = wrap(truco.title, 22).slice(0, 2);
+  titleLines.forEach((line, index) => events.push(text(W / 2, 260 + index * 84, line, { size: 70, bold: true, align: 8, color: '#5a2d12' })));
+  let y = 290 + titleLines.length * 84;
+  truco.steps.slice(0, 3).forEach((step, index) => {
+    const lines = wrap(step, 34).slice(0, 4);
+    const boxH = 40 + lines.length * 52;
+    events.push(rect(70, y, 940, boxH, '#fbe3bd'));
+    events.push(rect(70, y, 90, boxH, '#c9772f'));
+    events.push(text(115, y + boxH / 2 - 34, String(index + 1), { size: 60, bold: true, align: 8, color: '#ffffff' }));
+    lines.forEach((line, lineIndex) => events.push(text(190, y + 20 + lineIndex * 52, line, { size: 40, color: '#4a2610' })));
+    y += boxH + 26;
+  });
+  events.push(text(W / 2, H - 80, 'EsferaClick', { size: 40, bold: true, align: 8, color: '#6d3b1f' }));
+  return renderCard(events, '#fff4e0', outPath);
+}
+
+function trucoCaption(truco, seed) {
+  const question = pick(['¿Tú conoces otro truco para esto?', '¿Tu abuela lo hacía igual o tenía otro secreto?', '¿Qué otro truco de la casa nos recomiendas?'], seed);
+  const tags = { cocina: '#CocinaDominicana', limpieza: '#TrucosDeLimpieza', ropa: '#TrucosCaseros', casa: '#TrucosCaseros', matas: '#Plantas' };
+  return `👵🏽 Truco de la abuela: ${truco.title.toLowerCase()}\n\n${truco.steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}\n\n${question}\n\n#TrucosDeLaAbuela ${tags[truco.tag] || '#TrucosCaseros'} #EsferaClick`;
+}
+
+function nextTruco(used = []) {
+  const bank = JSON.parse(fs.readFileSync(path.join(__dirname, 'trucos-abuela.json'), 'utf8'));
+  const fresh = bank.filter((item) => !used.includes(item.title));
+  return (fresh.length ? fresh : bank)[0];
+}
+
 // ---------- textos ----------
 function pick(list, seed) {
   return list[Math.abs(seed) % list.length];
@@ -341,6 +376,9 @@ async function generateQuestions({ ollamaBaseUrl, model, themes, context = '', r
 }
 
 module.exports = {
+  trucoCard,
+  trucoCaption,
+  nextTruco,
   TEAMS,
   lidomGames,
   lidomStandings,

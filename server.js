@@ -6126,7 +6126,7 @@ async function autoApproveAlofokeClips() {
 
 // ---------- Posts de foto diarios de EsferaClick: LIDOM + "La pregunta del dia" (tools/esfera-posts.js) ----------
 const esferaPostsPath = path.join(dataDir, 'esfera-posts.json');
-const esferaDefaults = { enabled: true, results: '08:30', preview: '16:30', questions: ['11:00', '20:00'] };
+const esferaDefaults = { enabled: true, results: '08:30', preview: '16:30', questions: ['11:00', '20:00'], truco: '14:00' };
 let esferaRunning = false;
 
 function esferaSettings() {
@@ -6184,6 +6184,7 @@ async function esferaPostsTick({ force = false } = {}) {
     { key: 'lidom-resultados', time: settings.results },
     { key: 'lidom-hoy', time: settings.preview },
     ...settings.questions.map((time, index) => ({ key: `pregunta-${index + 1}`, time, index })),
+    ...(settings.truco ? [{ key: 'truco', time: settings.truco }] : []),
   ];
   const done = [];
   try {
@@ -6214,6 +6215,12 @@ async function esferaPostsTick({ force = false } = {}) {
           esfera.previewCard(today, games, standings, imagePath);
           caption = esfera.previewCaption(today, games);
           label = 'Hoy hay pelota';
+        } else if (slot.key === 'truco') {
+          const truco = esfera.nextTruco(state.trucos || []);
+          esfera.trucoCard(truco, imagePath);
+          caption = esfera.trucoCaption(truco, Number(today.slice(8)));
+          label = `Truco de la abuela: ${truco.title}`;
+          day.trucoTitle = truco.title;
         } else {
           if (!day.questions) {
             if (activeVideoJob || alofokeRunning) continue; // la GPU esta ocupada: se reintenta en 15 min
@@ -6240,6 +6247,7 @@ async function esferaPostsTick({ force = false } = {}) {
         }
         const result = await publishFacebookPhoto({ pageId, imageUrl: `${facebookVideoBaseUrl}/media/post-image/${imageName}`, caption, scheduledPublishTime });
         day[slot.key] = { ok: true, id: result.response?.id || result.response?.post_id || null, scheduled_for: new Date(scheduledPublishTime ? at : Date.now()).toISOString(), label };
+        if (slot.key === 'truco') state.trucos = [...(state.trucos || []), day.trucoTitle].slice(-200);
         if (slot.key.startsWith('pregunta')) state.questions = [...(state.questions || []), day.questions[slot.index].question];
         done.push(`• ${slot.time} ${escapeHtml(label)}`);
       } catch (error) {
