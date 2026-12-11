@@ -1664,7 +1664,7 @@ async function elevenLabsDecision(destinationId, script, { test = false, force =
   }
 }
 
-async function generateElevenLabsSpeech(text, { speed = 1 } = {}) {
+async function generateElevenLabsSpeech(text, { speed = 1, model = elevenLabsModel } = {}) {
   const response = await fetch(
     `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(elevenLabsVoiceId)}?output_format=mp3_44100_128`,
     {
@@ -1672,8 +1672,8 @@ async function generateElevenLabsSpeech(text, { speed = 1 } = {}) {
       headers: { 'xi-api-key': elevenLabsApiKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
       body: JSON.stringify({
         text: speechText(text),
-        model_id: elevenLabsModel,
-        language_code: elevenLabsModel.includes('v2_5') ? 'es' : undefined,
+        model_id: model,
+        language_code: model.includes('v2_5') ? 'es' : undefined,
         voice_settings: { stability: 0.5, similarity_boost: 0.75, style: 0, use_speaker_boost: true, speed: Math.min(1.2, Math.max(0.7, speed)) },
       }),
       signal: AbortSignal.timeout(3 * 60 * 1000),
@@ -2837,7 +2837,13 @@ async function publishFacebookReel({ pageId, videoUrl, description, scheduledPub
 }
 
 // Pagina de Facebook de cada canal: la elegida en Studio > Ajustes; si no, la de facebookDestinations.
+// Hasta que termine La Casa de Alofoke 3, EsferaClick publica solo clips reales de Alofoke:
+// las novelas hechas con IA rinden poco ahi y cada Reel IA marcado baja la calidad de la pagina.
+const facebookPausedUntil = { fanspeliculas: '2027-01-03T04:00:00Z' };
+
 function facebookPageFor(destinationId) {
+  const pausedUntil = studioSettings().facebookPausedUntil?.[destinationId] ?? facebookPausedUntil[destinationId];
+  if (pausedUntil && Date.now() < Date.parse(pausedUntil)) return null;
   const chosen = studioSettings().facebookPages?.[destinationId];
   if (chosen === '') return null;
   const pageId = chosen || facebookDestinations[destinationId]?.pageId
@@ -5567,7 +5573,7 @@ const alofokeLiveUrl = process.env.ALOFOKE_LIVE_URL || 'https://www.youtube.com/
 const ytDlpPath = process.env.YTDLP_PATH || '/app/tools/bin/yt-dlp';
 // Participantes de La Casa de Alofoke 3 (para escribir bien los nombres; se editan en el Studio).
 const alofokeDefaultParticipants = 'Alondra Carvajal, Edward Cruz, Las Mellas, Germán Gualey, Manuel Conet, Monchy Cadena, Ronny Alca, Nesi PR, Víctor Baujour, Héctor Poncelas, El Tal Bororo, Ely La Bella, Pouzi, Plací, Serpiente Venenosa, Supremo, Vanessa Valcárcel, Salma Flores, Kerry Kambell';
-const alofokeDefaults = { enabled: true, perRun: 3, minutes: 30, hours: [12, 18, 23], autoApproveHours: [12, 18, 23], autoApproveAfterHours: 2, introVoice: false, until: '2027-01-02', participants: alofokeDefaultParticipants };
+const alofokeDefaults = { enabled: true, perRun: 3, minutes: 30, hours: [12, 18, 23], autoApproveHours: [12, 18, 23], autoApproveAfterHours: 2, introVoice: true, until: '2027-01-02', participants: alofokeDefaultParticipants };
 const alofokeUnsafePattern = /desnud|sexo|sexual|er[oó]tic|teta|nalga|culo|pene|vagina|tocamiento|golpe|pelea f[ií]sica|sangre|arma|droga|menor de edad|suicid|viol[aó]/i;
 let alofokeRunning = false;
 
@@ -5776,9 +5782,10 @@ async function renderAlofokeClip({ sourcePath, window, moment, workDir, index })
   const start = window.start + moment.start;
   const duration = Math.round((moment.end - moment.start) * 10) / 10;
   // Voz en off de la intro (ajuste alofoke.introVoice). Sin ella el clip va con su audio original y subtitulos desde el inicio.
-  const withVoice = Boolean(alofokeSettings().introVoice);
+  let withVoice = Boolean(alofokeSettings().introVoice);
   const introPath = path.join(workDir, `intro-${index}.wav`);
-  if (withVoice) fs.writeFileSync(introPath, (await generateSpeech(moment.intro, 'fanspeliculas', { format: 'wav', forceLocal: true })).value);
+  const voice = withVoice ? await alofokeIntroVoice(moment.intro, introPath) : { provider: 'none', reason: 'introVoice apagado' };
+  if (withVoice && voice.provider === 'none') withVoice = false;
   const introSeconds = withVoice ? await probeMediaDuration(introPath) : 0;
   // Mientras habla la intro, el audio original baja; los subtitulos del clip empiezan despues.
   const duckUntil = withVoice ? Math.min(duration - 3, introSeconds + 0.5) : 0;
@@ -5828,7 +5835,35 @@ ${buildKaraokeEvents(words).join('\n')}
     '-filter_complex', filters.join(';'), '-map', '[v]', '-map', '[a]', '-t', String(duration),
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath], { timeout: 20 * 60_000 });
   await runCommand('ffmpeg', ['-y', '-v', 'error', '-ss', String(duration / 2), '-i', outputPath, '-frames:v', '1', '-vf', 'scale=540:-2', path.join(clipDir, 'scene-1.png')]);
-  return { slug, clipDir, outputName, outputPath, duration, start };
+  return { slug, clipDir, outputName, outputPath, duration, start, voice };
+}
+
+// Voz de la intro de Alofoke: ElevenLabs (voz dominicana) si queda cuota por encima de la reserva
+// para Vida con Dios; si no, sin voz (la de Piper suena demasiado a IA). alofoke.voiceProvider = 'piper' la fuerza.
+async function alofokeIntroVoice(text, wavPath) {
+  const settings = alofokeSettings();
+  const clean = String(text || '').trim();
+  if (!clean) return { provider: 'none', reason: 'sin intro' };
+  if (settings.voiceProvider === 'piper') {
+    fs.writeFileSync(wavPath, (await generateSpeech(clean, 'fanspeliculas', { format: 'wav', forceLocal: true })).value);
+    return { provider: 'piper' };
+  }
+  if (!elevenLabsApiKey || !elevenLabsVoiceId) return { provider: 'none', reason: 'sin ElevenLabs' };
+  const model = settings.voiceModel || 'eleven_flash_v2_5';
+  try {
+    const left = await elevenLabsCharactersLeft();
+    // flash/turbo cuestan medio credito por caracter
+    const needed = Math.ceil(clean.length * (/flash|turbo/.test(model) ? 0.5 : 1)) + 5;
+    const reserve = Number(settings.voiceReserve ?? 3500);
+    if (left - needed < reserve) return { provider: 'none', reason: `cuota ElevenLabs reservada para Vida con Dios (${left} quedan)` };
+    const mp3 = `${wavPath}.mp3`;
+    fs.writeFileSync(mp3, await generateElevenLabsSpeech(clean, { speed: 1.05, model }), { mode: 0o600 });
+    await runCommand('ffmpeg', ['-y', '-v', 'error', '-i', mp3, '-ac', '1', '-ar', '44100', '-c:a', 'pcm_s16le', wavPath]);
+    fs.rmSync(mp3, { force: true });
+    return { provider: 'elevenlabs', model, chars: clean.length };
+  } catch (error) {
+    return { provider: 'none', reason: error.message };
+  }
 }
 
 async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, startMinute = 0, count = null } = {}) {
@@ -5940,6 +5975,7 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
               generated_at: new Date().toISOString(),
               test: false,
               telegram_send_allowed: true,
+              intro_voice: clip.voice || null,
             };
             writeJson(path.join(clip.clipDir, 'metadata.json'), metadata);
             upsertContentItem({
@@ -7085,6 +7121,8 @@ if (require.main === module) {
 
 module.exports = {
   buildAlofokeClips,
+  alofokeIntroVoice,
+  generateElevenLabsSpeech,
   alofokeNextSlot,
   alofokeLoudness,
   chooseAlofokeMoments,
