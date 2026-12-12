@@ -3786,6 +3786,14 @@ function newsInScope(item) {
 
 // Los ganadores de antes del cambio a farandula y novelas no se replican (eran otro tipo de video).
 const replicaSince = { fanspeliculas: '2026-12-02' };
+// 2026-12-12 (pedido del usuario): en Vida con Dios lo que mas rinde es perdon y oracion. Ajustable en studioSettings.ideaFocus.religioso ('' lo apaga).
+const ideaFocusDefaults = {
+  religioso: 'Enfoque del canal: los videos de PERDON y de ORACION son los que mas vistas tienen. Al menos 5 de cada 7 temas deben ser de perdon (perdonar a otros, a la familia, a la pareja, a uno mismo, pedir perdon, el perdon de Dios) o de oracion (como orar, oraciones para momentos concretos, cuando la oracion no tiene respuesta). Cada uno con una situacion distinta y concreta; los demas, otros temas de fe.',
+};
+function ideaFocusFor(destinationId) {
+  const custom = studioSettings().ideaFocus?.[destinationId];
+  return typeof custom === 'string' ? custom.trim() : (ideaFocusDefaults[destinationId] || '');
+}
 
 // Nombres propios del texto (palabras en mayuscula que no van al inicio), para que no aparezcan en las imagenes.
 function properNamesIn(text) {
@@ -4086,6 +4094,7 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     `Propon ${count + 5} temas para los proximos videos. Cada tema es el TITULO publico del video: entre 5 y 11 palabras, concreto, que nombre una situacion, emocion o historia especifica.`,
     winners.length ? `Videos que MEJOR funcionaron en las ultimas 2 semanas (numerados):\n${winners.map((video, index) => `${index + 1}. "${video.title}" (${video.views} vistas${video.viewPercentage ? `, ${video.viewPercentage}% visto` : ''})`).join('\n')}` : '',
     replicaCount ? `${replicaCount} de los temas deben ser "replica": el MISMO tema o dolor de uno de esos videos ganadores, con un titulo totalmente distinto y un angulo nuevo (otra situacion, otra pregunta, otro momento). En "based_on" pon el numero del ganador.${destinationId === 'fanspeliculas' ? ' En novelas, la replica es la MISMA novela pero OTRO hecho o capitulo de las noticias, nunca el mismo suceso contado otra vez.' : ''}` : '',
+    destinationId === 'religioso' && ideaFocusFor(destinationId) ? ideaFocusFor(destinationId) : '',
     destinationId === 'fanspeliculas'
       ? 'Enfoque del canal: telenovelas del momento (turcas, mexicanas y dominicanas), que son lo que mas ve la audiencia; la farandula dominicana es solo ocasional. Casi todos los temas (6 de cada 7) deben ser de NOVELAS: capitulos, giros de la trama, parejas, villanos, estrenos y finales. Los de FARANDULA solo de artistas o del espectaculo. Descarta noticias de otros temas (series espanolas, cine de Hollywood, deportes, politica, cultura, instituciones, musica internacional).'
       : '',
