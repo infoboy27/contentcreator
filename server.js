@@ -5436,9 +5436,82 @@ function performanceReportHtml(channels) {
   return lines.join('\n');
 }
 
+// Avance semanal hacia la monetizacion (pedido del usuario 2026-12-12): tendencia del historial diario y ETA de EsferaClick.
+const esferaReachFixedAt = '2026-12-11'; // dia en que la app de Meta salio de modo Desarrollo
+function historyRowNear(history, dateKey) {
+  return [...history].reverse().find((row) => row.date <= dateKey) || history[0] || null;
+}
+function monetizationProgressHtml() {
+  const history = readJson(monetizationPath, {}).history || [];
+  const now = history.at(-1);
+  if (!now) return null;
+  const weekAgoKey = localDateKey(Date.now() - 7 * 86_400_000);
+  const before = historyRowNear(history, weekAgoKey);
+  const days = before && before !== now ? Math.max(1, Math.round((Date.parse(now.date) - Date.parse(before.date)) / 86_400_000)) : 0;
+  const n = (value) => String(Math.round(Number(value || 0))).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  const diff = (a, b) => (b == null || a == null ? '' : ` (${a - b >= 0 ? '+' : ''}${n(a - b)} en ${days} d)`);
+  const target = monetizationGoals.facebook.uniqueViewers28;
+  const lines = ['🎯 <b>Camino a la monetización</b>'];
+
+  const esfera = now.values['fb-esferaclick'];
+  const esferaBefore = before?.values?.['fb-esferaclick'];
+  if (esfera) {
+    // Meta entrega las personas unicas con retraso: se usan si ya son creibles, si no las vistas de Reels (aproximado, optimista).
+    const useUnique = (esfera.uniqueViewers28 || 0) >= 0.2 * (esfera.reelViews28 || 0) && esfera.uniqueViewers28 > 100;
+    const key = useUnique ? 'uniqueViewers28' : 'reelViews28';
+    const value = esfera[key] || 0;
+    const prev = esferaBefore?.[key];
+    lines.push('', '<b>EsferaClick (Facebook)</b>');
+    lines.push(`${useUnique ? 'Personas distintas' : 'Vistas de Reels'} en 28 días: <b>${n(value)}</b> de ${n(target)} (${(value / target * 100).toFixed(1).replace('.', ',')} %)${diff(value, prev)}`);
+    if (!useUnique) lines.push(`Personas distintas según Meta: ${n(esfera.uniqueViewers28)} (llega con retraso; se usan las vistas como aproximación).`);
+    lines.push(`Seguidores: ${n(esfera.followers)}${diff(esfera.followers, esferaBefore?.followers)}`);
+    const sinceFix = Math.round((Date.parse(now.date) - Date.parse(esferaReachFixedAt)) / 86_400_000);
+    // Mientras la ventana de 28 dias se llena, el ritmo diario es lo que sumo; despues, el promedio de la ventana.
+    const perDay = sinceFix < 28 && prev != null && days ? (value - prev) / days : value / 28;
+    lines.push(`Ritmo: ~${n(Math.round(perDay))} al día; hace falta ~${n(Math.ceil(target / 28))} al día sostenido.`);
+    if (prev && days >= 5) {
+      const weekly = Math.pow(value / Math.max(1, prev), 7 / days) - 1;
+      if (value >= target) lines.push('✅ Meta alcanzada: revisa el panel de monetización de Meta (lista de espera).');
+      else if (weekly > 0.01) {
+        const weeks = Math.log(target / Math.max(1, value)) / Math.log(1 + weekly);
+        const eta = new Date(Date.now() + weeks * 7 * 86_400_000).toLocaleDateString('es-DO', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'America/Santo_Domingo' });
+        lines.push(`Crecimiento semanal: ${(weekly * 100).toFixed(0)} %. ETA si sigue así: <b>${eta}</b> (~${Math.ceil(weeks)} semanas).`);
+        if (sinceFix < 28) lines.push('<i>Ojo: la ventana de 28 días aún se está llenando, así que el crecimiento sale inflado; el ETA es optimista.</i>');
+      } else lines.push(`Crecimiento semanal: ${(weekly * 100).toFixed(0)} %. Sin crecimiento no hay ETA: con este ritmo el techo es ~${n(Math.round(perDay * 28))}.`);
+    } else lines.push('ETA: aún faltan datos (hace falta al menos 5 días de historial).');
+  }
+
+  const vcdFb = now.values['fb-religioso'];
+  if (vcdFb) lines.push('', `<b>Vida con Dios (Facebook)</b>: ${n(vcdFb.followers)} seguidores, ${n(vcdFb.reelViews28)} vistas de Reels en 28 días${diff(vcdFb.reelViews28, before?.values?.['fb-religioso']?.reelViews28)}.`);
+
+  const yt = { religioso: 'Vida con Dios (YouTube)', fanspeliculas: 'Fans Películas (YouTube)' };
+  for (const [id, label] of Object.entries(yt)) {
+    const row = now.values[id];
+    if (!row) continue;
+    const prevRow = before?.values?.[id];
+    lines.push('', `<b>${label}</b>`);
+    lines.push(`Suscriptores: ${n(row.subs)}${diff(row.subs, prevRow?.subs)} → ${row.subs >= 500 ? '✅ 500 (membresías); falta 1.000 (anuncios)' : 'meta 500 (membresías) y 1.000 (anuncios)'}.`);
+    lines.push(`Vistas de Shorts en 90 días: ${n(row.shortsViews90)} de 3.000.000 · Horas de videos largos (12 meses): ${n(row.watchHours)} de 3.000.`);
+    const subsWeek = prevRow && days ? (row.subs - prevRow.subs) / days * 7 : 0;
+    if (row.subs < 1000 && subsWeek > 0) {
+      const goal = row.subs < 500 ? 500 : 1000;
+      const weeks = (goal - row.subs) / subsWeek;
+      lines.push(`A este ritmo (${subsWeek.toFixed(1)} subs/semana) llega a ${goal} en ~${weeks > 104 ? 'más de 2 años' : `${Math.ceil(weeks)} semanas`}.`);
+    }
+  }
+  lines.push('', '<i>Manda la captura del panel de monetización de Meta para confirmar las cifras.</i>');
+  return lines.join('\n');
+}
+
 async function sendWeeklyReport({ force = false } = {}) {
   const channels = await performanceSummary({ force: true });
   await notifyTelegram(performanceReportHtml(channels));
+  try {
+    const progress = monetizationProgressHtml();
+    if (progress) await notifyTelegram(progress);
+  } catch (error) {
+    console.warn(`[informe] avance de monetizacion: ${error.message}`);
+  }
   const state = readJson(growthStatePath, {});
   writeJson(growthStatePath, { ...state, lastReportWeek: localWeekKey(), lastReportAt: new Date().toISOString() });
   return { ok: true, channels, forced: force };
