@@ -109,6 +109,15 @@ function softenCopy(copy) {
   return { ...copy, title: softenProfanity(copy.title), hook: softenProfanity(copy.hook), intro: softenProfanity(copy.intro), question: softenProfanity(copy.question) };
 }
 
+// Temas sensibles (2026-12-12, pedido del usuario tras "¿Es racismo sentarse al lado de un negro?"):
+// raza, color de piel, nacionalidad, orientacion sexual, religion y odio. Meta les quita alcance o marca la pagina.
+// Si aparecen en los textos de la IA o en lo que se dice en el clip, el clip no se publica.
+const SENSITIVE_TOPIC = /racis|racial|(?<!\p{L})razas?(?!\p{L})|(?<!\p{L})negr(?:o|a|os|as|ito|ita|itos|itas)(?!\p{L})|(?<!\p{L})priet[oa]s?(?!\p{L})|haitian|xen[oó]fob|discrimin|homosex|(?<!\p{L})gays?(?!\p{L})|lesbian|maric|transg[eé]ner|transexual|travest|esclav|(?<!\p{L})nazi|antisemit|(?<!\p{L})jud[ií]o|musulm|isl[aá]m|terroris/iu;
+function sensitiveTopic(text) {
+  const match = String(text || '').normalize('NFC').match(SENSITIVE_TOPIC);
+  return match ? match[0] : null;
+}
+
 function quoteFallbackCopy(clipText, hook) {
   const quote = pickAlofokeQuote(clipText);
   const hookOk = hook && namesIn(hook).every((name) => heard(name, tokens(clipText)));
@@ -181,4 +190,4 @@ async function ensureFaithfulAlofokeCopy(moment, clipText, options = {}) {
   return softenCopy(await faithfulAlofokeCopy(moment, clipText, options));
 }
 
-module.exports = { softenProfanity, checkAlofokeCopy, ensureFaithfulAlofokeCopy, pickAlofokeQuote, quoteFallbackCopy, namesIn, supportRatio, tokens };
+module.exports = { sensitiveTopic, softenProfanity, checkAlofokeCopy, ensureFaithfulAlofokeCopy, pickAlofokeQuote, quoteFallbackCopy, namesIn, supportRatio, tokens };

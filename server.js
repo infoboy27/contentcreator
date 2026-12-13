@@ -4,7 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
 const { execFile } = require('child_process');
-const { ensureFaithfulAlofokeCopy } = require('./tools/alofoke-copy.js');
+const { ensureFaithfulAlofokeCopy, sensitiveTopic } = require('./tools/alofoke-copy.js');
 
 const publicDir = path.join(__dirname, 'public');
 const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -5821,7 +5821,7 @@ async function chooseAlofokeMoments(windows, count) {
     'Si el nombre de quien habla o de quien se habla aparece ESCRITO en la transcripcion de ese momento, ponlo en el "title" (la gente busca a los participantes por su nombre), escrito como en esta lista; si no aparece, NO pongas ningun nombre:',
     alofokeSettings().participants || '',
     'Si el nombre que se oye no esta en la lista, escribelo tal como se oye. Revisa la ortografia del titulo (ej. "chismoso", no "chimoso").',
-    'Marca "sensitive": true si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores o insultos graves al fisico de alguien. Esos no se publican.',
+    'Marca "sensitive": true si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores, insultos graves al fisico de alguien, o de raza, color de piel, racismo, nacionalidad (por ejemplo haitianos), orientacion sexual o religion. Esos no se publican.',
     'Si una ventana no tiene nada interesante, no la uses.',
     blocks,
   ].join('\n');
@@ -6011,6 +6011,12 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
               log: logStep,
             });
             Object.assign(moment, { title: faithful.title, hook: faithful.hook, intro: faithful.intro, question: faithful.question, copySource: faithful.source });
+            // Temas sensibles (raza, nacionalidad, orientacion sexual, religion): ni en los textos ni en lo que se dice.
+            const sensitiveWord = sensitiveTopic([moment.title, moment.hook, moment.intro, moment.question, clipText].join(' '));
+            if (sensitiveWord || alofokeUnsafePattern.test(`${moment.title} ${moment.hook} ${moment.intro} ${moment.question}`)) {
+              logStep(`clip ${index + 1} descartado por tema sensible (${sensitiveWord || 'texto no apto'}): ${moment.title}`);
+              continue;
+            }
             assertAllowedText(moment.title, moment.hook, moment.intro);
             logStep(`montando clip ${index + 1}/${moments.length}: ${moment.title}`);
             const clip = await renderAlofokeClip({ sourcePath, window: moment.window, moment, workDir, index });
