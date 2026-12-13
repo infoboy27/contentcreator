@@ -3764,6 +3764,8 @@ const entertainmentQueries = [
   ['novela', 'telenovela mexicana'],
   ['novela', 'Telemundo telenovela'],
   ['novela', 'telenovela dominicana'],
+  // 2026-12-13: los exitos fueron capitulos de novelas al aire (Las Estrellas). Busquedas de trama por novela
+  // (lista editable en studioSettings.fansNovelas) y de capitulos.
   ['farandula', 'farándula dominicana'],
   ['farandula', 'Alofoke Santiago Matías'],
   ['farandula', 'artistas dominicanos farándula'],
@@ -3822,14 +3824,21 @@ async function searxngSearch(query, { timeRange = 'week', categories = 'news' } 
 }
 
 // Noticias de la semana para el canal de farandula y novelas (cache de 6 h).
+const fansNovelasDefault = ['Tierra de amor y coraje', 'Infinito amor', 'Sabor a ti', 'Mi corazón es tuyo'];
+function fansNovelaQueries() {
+  const list = studioSettings().fansNovelas;
+  // En categoria noticias y con rango de un mes (con "capitulo" o rango de una semana casi no hay resultados).
+  return (Array.isArray(list) && list.length ? list : fansNovelasDefault).slice(0, 8).map((name) => ['novela', name, { timeRange: 'month' }]);
+}
+
 async function entertainmentNews({ force = false } = {}) {
   const cached = readJson(newsCachePath, null);
   if (!force && cached && Date.now() - Date.parse(cached.fetched_at) < 6 * 3600_000 && cached.items?.length) return cached.items.filter(newsInScope);
   const seen = new Set();
   const items = [];
-  for (const [kind, query] of entertainmentQueries) {
+  for (const [kind, query, options] of [...fansNovelaQueries(), ...entertainmentQueries]) {
     try {
-      for (const item of (await searxngSearch(query)).slice(0, 6)) {
+      for (const item of (await searxngSearch(query, options)).slice(0, 6)) {
         const key = normalizeContentKey(item.title).slice(0, 60);
         if (seen.has(item.url) || seen.has(key)) continue;
         if (!newsInScope({ ...item, kind })) continue;
@@ -4034,7 +4043,7 @@ async function requestStructuredIdeasLocal(prompt) {
             type: 'array',
             items: {
               type: 'object',
-              properties: { title: { type: 'string' }, kind: { type: 'string', enum: ['replica', 'nueva'] }, based_on: { type: 'integer' }, news: { type: 'array', items: { type: 'integer' } } },
+              properties: { title: { type: 'string' }, kind: { type: 'string', enum: ['replica', 'nueva'] }, based_on: { type: 'integer' }, news: { type: 'array', items: { type: 'integer' } }, novela: { type: 'string' } },
               required: ['title', 'kind', 'based_on', 'news'],
             },
           },
@@ -4055,6 +4064,43 @@ async function requestStructuredIdeasLocal(prompt) {
 
 // Elige los temas: la mitad replica (con titulo y angulo nuevos) lo que mejor funciono en las
 // ultimas 2 semanas; la otra mitad son temas nuevos (en farandula, sacados de noticias reales de la semana).
+// Fans (revision 2026-12-13): los exitos fueron momentos fuertes de la trama con el nombre de la novela en el titulo
+// (el 20 % de las vistas viene de busquedas); los fracasos, noticias de actores, escenas tranquilas y la misma pareja repetida.
+const fansWeakMoment = /\b(conversa|conversan|platica|platican|charla|charlan|cocina|cocinan|se desahoga|desahoga|pasea|pasean|disfruta|disfrutan|celebra su|posa|posan|protagoniza|protagonizan|conoce a los actores)\b/i;
+// Noticias de produccion o de actores (estrenos, papeles, plataformas): 3-105 vistas.
+const fansProductionNews = /\b(papel|rol|reparto|elenco|actor|actriz|actores|estreno|estrena|estrenan|temporada|adaptaci[oó]n|versi[oó]n|grabaci[oó]n|rodaje|hbo|netflix|disney|vix|plataforma|pantalla|llega con|regresa con|nueva historia|nueva serie|nueva novela|personajes de|qui[eé]n es qui[eé]n|premio|festival|ser[aá] la villana|villana de|adapta|televisi[oó]n abierta|por qu[eé] .* (enganch|conquist))\b/i;
+const fansNameStop = new Set(['Por', 'Qué', 'Cómo', 'Cuándo', 'Dónde', 'Quién', 'Lo', 'La', 'El', 'Los', 'Las', 'Un', 'Una', 'Si', 'Así', 'En', 'Y', 'Tras', 'Al', 'Del']);
+function fansCharacters(title, novela = '') {
+  const novelaWords = new Set(String(novela).split(/\s+/).map((word) => normalizeContentKey(word)));
+  return [...new Set(String(title).split(/\s+/).map((word) => word.replace(/[^\p{L}]/gu, ''))
+    .filter((word) => word.length > 2 && /^\p{Lu}/u.test(word) && !fansNameStop.has(word) && !novelaWords.has(normalizeContentKey(word))))];
+}
+function fansIdeaCheck(rawIdea, rawNovela, accepted, recentTitles, sources = []) {
+  const idea = String(rawIdea || '').replace(/^(r[eé]plica|nueva|tema)\s*[:\-]\s*/i, '').trim();
+  const novela = String(rawNovela || '').replace(/["“”«»]/g, '').replace(/^(la |el )?(novela|telenovela|serie)\s+/i, '').trim();
+  if (!novela || novela.split(/\s+/).length > 6) return { ok: false, reason: 'sin nombre de novela' };
+  if (fansWeakMoment.test(idea)) return { ok: false, reason: 'momento flojo' };
+  if (fansProductionNews.test(idea)) return { ok: false, reason: 'noticia de produccion o de actores' };
+  // Tiene que salir de una noticia real que nombre la novela (las replicas sin noticia inventaban la trama).
+  const sourceText = normalizeContentKey(sources.map((source) => `${source.title} ${source.snippet} ${source.url}`).join(' ')).replace(/-/g, ' ');
+  if (!sources.length) return { ok: false, reason: 'sin noticia' };
+  if (!sourceText.includes(normalizeContentKey(novela))) return { ok: false, reason: `la noticia no nombra "${novela}"` };
+  let title = idea;
+  if (!normalizeContentKey(title).includes(normalizeContentKey(novela))) {
+    title = `${title.replace(/[.!]+$/, '')} en ${novela}`;
+    if (title.length > 80) return { ok: false, reason: 'sin nombre de novela y no cabe' };
+  }
+  const key = normalizeContentKey(novela);
+  // Maximo 2 por novela entre la tanda y lo de +-7 dias (los titulos viejos sin nombre de novela no cuentan).
+  const sameNovela = [...accepted.map((item) => item.idea), ...recentTitles].filter((other) => normalizeContentKey(other).includes(key)).length;
+  if (sameNovela >= 2) return { ok: false, reason: `ya hay 2 de ${novela}` };
+  // La misma pareja (2+ personajes en comun) no se repite en la tanda ni con lo de esta semana.
+  const characters = fansCharacters(title, novela);
+  const repeated = [...accepted.map((item) => item.idea), ...recentTitles].find((other) => fansCharacters(other, novela).filter((name) => characters.includes(name)).length >= 2);
+  if (repeated) return { ok: false, reason: `mismos personajes que "${repeated}"` };
+  return { ok: true, idea: title, novela };
+}
+
 async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}) {
   const { count: defaultCount, description } = aiIdeaChannels[destinationId];
   const count = requested || defaultCount;
@@ -4093,10 +4139,15 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     `Canal: ${description}`,
     `Propon ${count + 5} temas para los proximos videos. Cada tema es el TITULO publico del video: entre 5 y 11 palabras, concreto, que nombre una situacion, emocion o historia especifica.`,
     winners.length ? `Videos que MEJOR funcionaron en las ultimas 2 semanas (numerados):\n${winners.map((video, index) => `${index + 1}. "${video.title}" (${video.views} vistas${video.viewPercentage ? `, ${video.viewPercentage}% visto` : ''})`).join('\n')}` : '',
-    replicaCount ? `${replicaCount} de los temas deben ser "replica": el MISMO tema o dolor de uno de esos videos ganadores, con un titulo totalmente distinto y un angulo nuevo (otra situacion, otra pregunta, otro momento). En "based_on" pon el numero del ganador.${destinationId === 'fanspeliculas' ? ' En novelas, la replica es la MISMA novela pero OTRO hecho o capitulo de las noticias, nunca el mismo suceso contado otra vez.' : ''}` : '',
+    replicaCount ? `${replicaCount} de los temas deben ser "replica": el MISMO tema o dolor de uno de esos videos ganadores, con un titulo totalmente distinto y un angulo nuevo (otra situacion, otra pregunta, otro momento). En "based_on" pon el numero del ganador.${destinationId === 'fanspeliculas' ? ' En novelas, la replica es la MISMA novela pero OTRO hecho o capitulo que este en las noticias de abajo (pon sus numeros en "news"), nunca el mismo suceso contado otra vez ni un hecho inventado.' : ''}` : '',
     destinationId === 'religioso' && ideaFocusFor(destinationId) ? ideaFocusFor(destinationId) : '',
     destinationId === 'fanspeliculas'
-      ? 'Enfoque del canal: telenovelas del momento (turcas, mexicanas y dominicanas), que son lo que mas ve la audiencia; la farandula dominicana es solo ocasional. Casi todos los temas (6 de cada 7) deben ser de NOVELAS: capitulos, giros de la trama, parejas, villanos, estrenos y finales. Los de FARANDULA solo de artistas o del espectaculo. Descarta noticias de otros temas (series espanolas, cine de Hollywood, deportes, politica, cultura, instituciones, musica internacional).'
+      ? [
+        'Enfoque del canal: SOLO lo que pasa DENTRO de las telenovelas del momento (turcas, mexicanas y dominicanas). Nada de farandula ni de noticias sobre actores (estrenos de series, vacaciones, premios, entrevistas): esos videos tuvieron 3-105 vistas y los de la trama 240-513.',
+        'Cada tema es un MOMENTO FUERTE de un capitulo: se revela un secreto, una traicion, un enfrentamiento, una exigencia, un beso, una boda, un regreso, una venganza, una despedida o un final. Descarta escenas tranquilas (conversan, cocinan, se desahoga, pasean).',
+        'El TITULO debe terminar con "en <nombre de la novela>" (por ejemplo "Jerónimo exige su parte del rancho en Tierra de Amor"): la gente busca la novela por su nombre. En "novela" pon ese nombre exacto, tal como sale en la noticia.',
+        'Como mucho 2 temas de la misma novela, y nunca dos temas con los mismos personajes.',
+      ].join(' ')
       : '',
     news.length ? `Noticias reales de esta semana (numeradas). Los temas "nueva" de este canal DEBEN salir de estas noticias; en "news" pon los numeros de las noticias que usa (1 a 3):\n${news.map((item, index) => `${index + 1}. [${item.kind === 'novela' ? 'NOVELA' : 'FARANDULA'}] ${item.title} — ${item.snippet.slice(0, 160)} (${item.source})`).join('\n')}` : '',
     news.length ? 'Elige las noticias con mas interes para fans latinos (capitulos que dan de que hablar, estrenos, finales, rating, regresos, realities). Cada tema trata UNA sola noticia y su titulo es FIEL a ella: no mezcles ganchos de otros videos con personas reales, no insinues romances, peleas ni escandalos que la noticia no afirma, y nada sobre el cuerpo, la salud o la vida sexual de nadie.' : '',
@@ -4107,6 +4158,11 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     recentTitles.length ? `Titulos ya usados en los ultimos 30 dias (no los repitas tal cual):\n- ${[...new Set(recentTitles)].slice(-40).join('\n- ')}` : '',
   ].filter(Boolean).join('\n\n');
 
+  // Fans: titulos de los ultimos 7 dias y de la semana planeada (para no repetir la misma pareja).
+  const fansRecentWeek = destinationId === 'fanspeliculas' ? [
+    ...readContentHistory().filter((item) => item.destinationId === destinationId && Date.parse(item.created_at || item.generated_at || '') >= Date.parse(dateKey) - 7 * 86_400_000).map((item) => item.title || item.idea),
+    ...(readWeekPlan()?.items || []).filter((item) => item.destinationId === destinationId && item.idea && Math.abs(Date.parse(item.date) - Date.parse(dateKey)) <= 7 * 86_400_000).map((item) => item.idea),
+  ].filter(Boolean) : [];
   const accepted = [];
   for (let round = 1; round <= 2 && accepted.length < count; round += 1) {
   const rawIdeas = await requestStructuredIdeasLocal(prompt);
@@ -4133,7 +4189,13 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     if (winner && overlap(idea, recentTitles.filter((title) => normalizeContentKey(title) !== normalizeContentKey(winner.title)).map(significantTopicWords).filter((words) => words.length)) >= 0.75) { debug(idea, 'descartada replica parecida a otro titulo reciente'); continue; }
     const sources = (Array.isArray(raw.news) ? raw.news : []).map((number) => news[Number(number) - 1]).filter(Boolean).slice(0, 3);
     if (destinationId === 'fanspeliculas' && !winner && news.length && !sources.length) { debug(idea, 'descartada sin noticia'); continue; }
-    accepted.push({ idea, kind: winner ? 'replica' : 'nueva', basedOn: winner ? { id: winner.id, title: winner.title, views: winner.views } : null, sources });
+    let finalIdea = idea;
+    if (destinationId === 'fanspeliculas') {
+      const checked = fansIdeaCheck(idea, raw.novela, accepted, fansRecentWeek, sources);
+      if (!checked.ok) { debug(idea, `descartada fans (${checked.reason})`); continue; }
+      finalIdea = checked.idea;
+    }
+    accepted.push({ idea: finalIdea, kind: winner ? 'replica' : 'nueva', basedOn: winner ? { id: winner.id, title: winner.title, views: winner.views } : null, sources });
   }
   }
   // Primero las replicas que pide la proporcion, luego las nuevas.
@@ -4143,7 +4205,8 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
     // Auditoria 2026-12-07: las novelas tuvieron 190-510 vistas y la farandula 7-67.
     // Casi todo novelas: como mucho 1 de farandula cada 7, y solo si faltan novelas para llenar.
     const novelas = fresh.filter((item) => item.sources.some((source) => source.kind === 'novela'));
-    const farandula = fresh.filter((item) => !novelas.includes(item)).slice(0, Math.max(1, Math.floor(count / 7)));
+    // 2026-12-13: la farandula y las noticias de actores ya no entran (3-105 vistas contra 240-513 de la trama).
+    const farandula = [];
     fresh = [];
     while (novelas.length || farandula.length) {
       for (let k = 0; k < 6 && novelas.length; k += 1) fresh.push(novelas.shift());
@@ -4160,6 +4223,8 @@ async function generateAiIdeas(destinationId, dateKey, { count: requested } = {}
   console.log(`[ideas] ${destinationId}: ${replicas.length} replicas de ganadores, ${fresh.length} nuevas${news.length ? ` (${news.length} noticias)` : ''}`);
   // Si el modelo dio pocas ideas validas, se completa con las listas fijas que no se usaron hace poco.
   for (const item of bank) {
+    // Fans: los temas genericos de la lista fija tuvieron 10-60 vistas; mejor menos ideas que relleno.
+    if (destinationId === 'fanspeliculas') break;
     if (ideas.length >= count) break;
     if (!avoid.has(normalizeContentKey(item)) && !ideas.includes(item)) ideas.push(item);
   }
@@ -7506,6 +7571,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  rejectContent,
+  retryWeekItem,
+  generateAiIdeas,
   monetizationDashboard,
   esferaPostsTick,
   buildAlofokeClips,
