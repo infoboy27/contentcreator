@@ -6379,6 +6379,152 @@ async function monetizationDashboard({ force = false } = {}) {
   return { ...current, goals: monetizationGoals, history: history.slice(-400) };
 }
 
+// ---------- Estadisticas de EsferaClick: GET /api/stats/esferaclick (clave, sesion del Studio o token interno) ----------
+const statsKeyPath = path.join(dataDir, 'stats-key.json');
+const esferaStatsGoal = 150_000;
+let esferaStatsCache = null;
+
+function statsKey() {
+  if (process.env.STATS_KEY) return process.env.STATS_KEY;
+  const stored = readJson(statsKeyPath, {});
+  if (stored.key) return stored.key;
+  const key = crypto.randomBytes(18).toString('base64url');
+  writeJson(statsKeyPath, { key, created_at: new Date().toISOString() });
+  return key;
+}
+
+function statsAuthorized(req, url) {
+  const given = String(url.searchParams.get('key') || req.headers['x-stats-key'] || '');
+  const expected = statsKey();
+  if (given && given.length === expected.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))) return true;
+  if (internalToken && req.headers['x-internal-token'] === internalToken) return true;
+  return studioAuthorized(req);
+}
+
+function localAlofokeClipStats() {
+  const dir = path.join(dataDir, 'generated-videos');
+  const today = localDateKey();
+  const weekAgo = localDateKey(Date.now() - 6 * 86_400_000);
+  const out = { today: { created: 0, published: 0 }, last7: { created: 0, published: 0 } };
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    const meta = readJson(path.join(dir, name, 'metadata.json'), null);
+    if (!meta || !String(meta.destinationId || '').includes('alofoke') || meta.test) continue;
+    const created = meta.created_at ? localDateKey(Date.parse(meta.created_at)) : null;
+    const published = meta.published_at ? localDateKey(Date.parse(meta.published_at)) : null;
+    if (created === today) out.today.created += 1;
+    if (created && created >= weekAgo) out.last7.created += 1;
+    if (published === today) out.today.published += 1;
+    if (published && published >= weekAgo) out.last7.published += 1;
+  }
+  return out;
+}
+
+async function esferaStats({ force = false, days = 28 } = {}) {
+  if (!force && esferaStatsCache && esferaStatsCache.days === days && Date.now() - esferaStatsCache.at < 15 * 60_000) return esferaStatsCache.data;
+  const pageId = esferaPageId('esferaclick');
+  if (!pageId) throw new Error('EsferaClick no tiene pageId configurado.');
+  const response = await fetch(`${facebookRewardsBaseUrl}/internal/contentcreator/facebook-stats?pageId=${encodeURIComponent(pageId)}&days=${days}`, {
+    headers: { 'x-internal-token': internalToken },
+    signal: AbortSignal.timeout(90_000),
+  });
+  const fb = await response.json().catch(() => ({}));
+  if (!response.ok || !fb.ok) throw new Error(fb.error || `facebook-stats HTTP ${response.status}`);
+
+  const unique28 = fb.totals28?.page_total_media_view_unique ?? null;
+  const today = localDateKey();
+  // El dia de hoy esta incompleto: el ritmo usa solo dias cerrados.
+  const closed = fb.daily.filter((row) => row.date < today);
+  const last7 = closed.slice(-7);
+  const prev7 = closed.slice(-14, -7);
+  const avg = (rows, key) => (rows.length ? Math.round(rows.reduce((sum, row) => sum + (row[key] || 0), 0) / rows.length) : null);
+  const avgUnique7 = avg(last7, 'page_total_media_view_unique');
+  const avgUniquePrev7 = avg(prev7, 'page_total_media_view_unique');
+  const neededPerDay = Math.ceil(esferaStatsGoal / 28);
+  const reels = [...(fb.reels || [])];
+  const weekAgoIso = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  const reels7 = reels.filter((reel) => reel.created_time >= weekAgoIso);
+  const sumViews = (rows) => rows.reduce((sum, reel) => sum + (reel.views || 0), 0);
+  const split = (rows) => {
+    const alofoke = rows.filter((reel) => reel.alofoke);
+    const other = rows.filter((reel) => !reel.alofoke);
+    return {
+      alofoke: { reels: alofoke.length, views: sumViews(alofoke), avgViews: alofoke.length ? Math.round(sumViews(alofoke) / alofoke.length) : 0 },
+      otros: { reels: other.length, views: sumViews(other), avgViews: other.length ? Math.round(sumViews(other) / other.length) : 0 },
+    };
+  };
+  const postsToday = readJson(esferaPostsPath, {}).days?.[today] || {};
+  const history = (readJson(monetizationPath, {}).history || [])
+    .filter((row) => row.values?.['fb-esferaclick'])
+    .slice(-30)
+    .map((row) => ({ date: row.date, ...row.values['fb-esferaclick'] }));
+
+  const data = {
+    ok: true,
+    updated_at: new Date().toISOString(),
+    page: { name: fb.name, pageId, followers: fb.followers, category: fb.category, link: fb.link },
+    meta150k: {
+      goal: esferaStatsGoal,
+      uniqueViewers28: unique28,
+      percent: unique28 != null ? Math.round((unique28 / esferaStatsGoal) * 1000) / 10 : null,
+      missing: unique28 != null ? Math.max(0, esferaStatsGoal - unique28) : null,
+      neededPerDay,
+      avgUniquePerDay7: avgUnique7,
+      avgUniquePerDayPrev7: avgUniquePrev7,
+      trend: avgUnique7 != null && avgUniquePrev7 ? `${avgUnique7 >= avgUniquePrev7 ? '+' : ''}${Math.round(((avgUnique7 - avgUniquePrev7) / avgUniquePrev7) * 100)}%` : null,
+      note: 'Sumar personas por dia sobreestima las de 28 dias (la misma persona cuenta varios dias). El alcance real empezo el 2026-12-11 (app de Meta en modo Publicada).',
+    },
+    totals28: { ...fb.totals28, reels: reels.length, reelViews: sumViews(reels) },
+    reels7d: { count: reels7.length, views: sumViews(reels7), ...split(reels7) },
+    topReels7d: [...reels7].sort((a, b) => b.views - a.views).slice(0, 5),
+    latestReels: reels.slice(0, 8),
+    daily: fb.daily.map((row) => ({
+      date: row.date,
+      partial: row.date >= today,
+      uniqueViewers: row.page_total_media_view_unique ?? null,
+      views: row.page_media_view ?? null,
+      videoViews: row.page_video_views ?? null,
+      engagement: row.page_post_engagements ?? null,
+      follows: row.page_daily_follows_unique ?? null,
+      unfollows: row.page_daily_unfollows_unique ?? null,
+    })),
+    contentcreator: {
+      alofokeClips: localAlofokeClipStats(),
+      photoPostsToday: Object.entries(postsToday).flatMap(([slot, value]) => (Array.isArray(value) ? value.map((item, index) => [`${slot}-${index + 1}`, item]) : [[slot, value]]))
+        .map(([slot, value]) => ({ slot, ok: Boolean(value?.ok || value?.id), skipped: Boolean(value?.skipped), scheduled_for: value?.scheduled_for || null, reason: value?.reason || value?.error || null })),
+    },
+    history,
+    errors: fb.errors || {},
+  };
+  esferaStatsCache = { at: Date.now(), days, data };
+  return data;
+}
+
+function esferaStatsText(stats) {
+  const n = (value) => (value == null ? '—' : Number(value).toLocaleString('es-DO'));
+  const m = stats.meta150k;
+  const lines = [
+    `📊 ${stats.page.name} — ${new Date(stats.updated_at).toLocaleString('es-DO', { timeZone: 'America/Santo_Domingo' })}`,
+    `Seguidores: ${n(stats.page.followers)}`,
+    '',
+    `Meta monetización: ${n(m.uniqueViewers28)} / ${n(m.goal)} personas en 28 días (${m.percent ?? '—'} %)`,
+    `Faltan: ${n(m.missing)} · hacen falta ~${n(m.neededPerDay)} personas/día`,
+    `Ritmo últimos 7 días: ${n(m.avgUniquePerDay7)}/día${m.trend ? ` (${m.trend} vs semana anterior)` : ''}`,
+    '',
+    `Reels 7 días: ${stats.reels7d.count} · ${n(stats.reels7d.views)} vistas`,
+    `  Alofoke: ${stats.reels7d.alofoke.reels} reels, media ${n(stats.reels7d.alofoke.avgViews)}`,
+    `  Otros: ${stats.reels7d.otros.reels} reels, media ${n(stats.reels7d.otros.avgViews)}`,
+    `Clips Alofoke hoy: ${stats.contentcreator.alofokeClips.today.created} creados, ${stats.contentcreator.alofokeClips.today.published} publicados`,
+    '',
+    'Top Reels 7 días:',
+    ...stats.topReels7d.map((reel, index) => `${index + 1}. ${n(reel.views)} — ${reel.title.slice(0, 70)}`),
+    '',
+    'Últimos días (personas · vistas · interacciones · nuevos seguidores):',
+    ...stats.daily.slice(-7).map((row) => `${row.date}${row.partial ? '*' : ' '} ${n(row.uniqueViewers)} · ${n(row.views)} · ${n(row.engagement)} · +${n(row.follows)}`),
+    '* día en curso',
+  ];
+  return lines.join('\n');
+}
+
 function saveMonetizationManual(body) {
   const stored = readJson(monetizationPath, {});
   const pageKey = ['esferaclick', 'religioso'].includes(body.pageKey) ? body.pageKey : null;
@@ -7160,6 +7306,18 @@ Subscribers: ${report.channel.statistics.subscriberCount ?? 'hidden'}
 Total views: ${report.channel.statistics.viewCount}
 Videos: ${report.channel.statistics.videoCount}</div>
 <p><a href="/studio">Volver al Studio</a></p></main></body></html>`, 'text/html; charset=utf-8');
+    }
+
+    if (url.pathname === '/api/stats/esferaclick' && req.method === 'GET') {
+      if (!statsAuthorized(req, url)) return json(res, 401, { ok: false, error: 'Unauthorized' });
+      try {
+        const days = Math.min(90, Math.max(7, Number(url.searchParams.get('days')) || 28));
+        const stats = await esferaStats({ force: url.searchParams.get('force') === '1', days });
+        if (url.searchParams.get('format') === 'text') return send(res, 200, esferaStatsText(stats), 'text/plain; charset=utf-8');
+        return json(res, 200, stats);
+      } catch (error) {
+        return json(res, 502, { ok: false, error: error.message });
+      }
     }
 
     if (url.pathname === '/api/youtube/report') {
