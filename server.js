@@ -5886,7 +5886,8 @@ async function chooseAlofokeMoments(windows, count) {
     'Si el nombre de quien habla o de quien se habla aparece ESCRITO en la transcripcion de ese momento, ponlo en el "title" (la gente busca a los participantes por su nombre), escrito como en esta lista; si no aparece, NO pongas ningun nombre:',
     alofokeSettings().participants || '',
     'Si el nombre que se oye no esta en la lista, escribelo tal como se oye. Revisa la ortografia del titulo (ej. "chismoso", no "chimoso").',
-    'Marca "sensitive": true si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores, insultos graves al fisico de alguien, o de raza, color de piel, racismo, nacionalidad (por ejemplo haitianos), orientacion sexual o religion. Esos no se publican.',
+    'Marca "sensitive": true SOLO si el momento trata de sexo, desnudez, violencia fisica, drogas, salud, menores, insultos graves al fisico de alguien, o de raza, color de piel, racismo, nacionalidad (por ejemplo haitianos), orientacion sexual o religion. Esos no se publican.',
+    'Lo normal del reality NO es sensible: chismes, celos, coqueteo, quien le tira a quien, discusiones de palabra, bromas, bailes, comida, juegos o estrategia. Esos van con "sensitive": false.',
     'Si una ventana no tiene nada interesante, no la uses.',
     blocks,
   ].join('\n');
@@ -6052,7 +6053,13 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
         }
         if (!windows.some((window) => window.words.length)) throw new Error('No se pudo transcribir ningun momento (revisa speaches).');
         logStep('eligiendo los mejores momentos con la IA local');
-        const moments = (await chooseAlofokeMoments(windows, wanted))
+        // Se piden candidatos de todas las ventanas: si la IA descarta uno, queda otro (antes, 1 descarte = 0 clips).
+        const candidates = await chooseAlofokeMoments(windows, windows.length);
+        for (const moment of candidates) {
+          if (moment.sensitive) logStep(`descartado por sensible: ventana ${moment.window} "${String(moment.title || '').slice(0, 80)}"`);
+        }
+        if (!candidates.length) logStep('la IA no eligio ningun momento');
+        const moments = candidates
           .filter((moment) => windows[moment.window - 1] && !moment.sensitive)
           .map((moment) => {
             const window = windows[moment.window - 1];
@@ -6061,7 +6068,11 @@ async function buildAlofokeClips({ source = 'studio', url = '', minutes = null, 
             const end = alofokeSentenceEnd(window.words, baseEnd, Math.min(window.length, start + 40));
             return { ...moment, window, start, end, title: polishSpanishText(moment.title), hook: polishSpanishText(moment.hook), intro: polishSpanishText(moment.intro), question: polishSpanishText(moment.question) };
           })
-          .filter((moment) => !alofokeUnsafePattern.test(`${moment.title} ${moment.hook} ${moment.intro}`))
+          .filter((moment) => {
+            const unsafe = alofokeUnsafePattern.test(`${moment.title} ${moment.hook} ${moment.intro}`);
+            if (unsafe) logStep(`descartado por palabra vetada: "${String(moment.title || '').slice(0, 80)}"`);
+            return !unsafe;
+          })
           .filter((moment, index, all) => all.findIndex((other) => other.window === moment.window) === index)
           .slice(0, wanted);
         const created = [];
