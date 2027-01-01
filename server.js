@@ -6538,18 +6538,18 @@ function saveMonetizationManual(body) {
 
 // ---------- Posts de foto diarios de EsferaClick: LIDOM + "La pregunta del dia" (tools/esfera-posts.js) ----------
 const esferaPostsPath = path.join(dataDir, 'esfera-posts.json');
-const esferaDefaults = { enabled: true, results: '08:30', preview: '16:30', questions: ['11:00', '20:00'], truco: '14:00', versiculo: '06:30', oracion: '21:30' };
+const esferaDefaults = { enabled: true, results: '08:30', preview: '16:30', questions: ['11:00', '20:00'], truco: '14:00', versiculo: '06:30', oracion: '21:30', sabias: ['12:30', '18:30'] };
 let esferaRunning = false;
 
 function esferaSettings() {
   return { ...esferaDefaults, ...(studioSettings().esferaPosts || {}) };
 }
 
-async function publishFacebookPhoto({ pageId, imageUrl, caption, scheduledPublishTime = null }) {
+async function publishFacebookPhoto({ pageId, imageUrl, caption, scheduledPublishTime = null, aiGenerated = false }) {
   const response = await fetch(`${facebookRewardsBaseUrl}/internal/contentcreator/facebook-photo`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-internal-token': internalToken },
-    body: JSON.stringify({ pageId, imageUrl, caption, scheduledPublishTime }),
+    body: JSON.stringify({ pageId, imageUrl, caption, scheduledPublishTime, aiGenerated }),
     signal: AbortSignal.timeout(2 * 60_000),
   });
   const payload = await response.json().catch(() => ({}));
@@ -6584,6 +6584,7 @@ function esferaSlots(settings) {
     { key: 'lidom-hoy', time: settings.preview, pageKey: 'esferaclick' },
     ...settings.questions.map((time, index) => ({ key: `pregunta-${index + 1}`, time, index, pageKey: 'esferaclick', static: true })),
     ...(settings.truco ? [{ key: 'truco', time: settings.truco, pageKey: 'esferaclick', static: true }] : []),
+    ...(settings.sabias || []).map((time, index) => ({ key: `sabias-${index + 1}`, time, index, pageKey: 'esferaclick', static: true })),
     ...(settings.versiculo ? [{ key: 'vida-versiculo', time: settings.versiculo, pageKey: 'religioso', static: true }] : []),
     ...(settings.oracion ? [{ key: 'vida-oracion', time: settings.oracion, pageKey: 'religioso', static: true }] : []),
   ].filter((slot) => slot.time);
@@ -6627,6 +6628,7 @@ async function esferaPostsTick({ force = false } = {}) {
         fs.mkdirSync(path.dirname(imagePath), { recursive: true });
         let caption = '';
         let label = '';
+        let aiGenerated = false;
         try {
           if (slot.key === 'lidom-resultados') {
             const games = await esfera.lidomGames(previous);
@@ -6652,6 +6654,16 @@ async function esferaPostsTick({ force = false } = {}) {
             esfera.trucoCard(truco, imagePath);
             caption = esfera.trucoCaption(truco, Number(dateKey.slice(8)));
             label = `Truco de la abuela: ${truco.title}`;
+          } else if (slot.key.startsWith('sabias')) {
+            const bank = esfera.loadSabias(dataDir);
+            const taken = [...(state.sabias || []), ...Object.keys(day).filter((key) => key.startsWith('sabias') && key !== slot.key).map((key) => day[key]?.sabiasId)];
+            const item = day[slot.key]?.sabiasId ? bank.find((other) => other.id === day[slot.key].sabiasId) : esfera.nextSabias(taken.filter(Boolean), dataDir);
+            if (!item) { day[slot.key] = { skipped: true, reason: 'no hay datos con ilustración aprobada' }; continue; }
+            day[slot.key] = { ...(day[slot.key] || {}), sabiasId: item.id };
+            esfera.sabiasCard(item, esfera.sabiasImagePath(item, dataDir), imagePath);
+            caption = esfera.sabiasCaption(item);
+            label = `¿Sabías que? ${item.title}`;
+            aiGenerated = true;
           } else if (slot.key === 'vida-versiculo') {
             const verse = esfera.verseFor(dateKey, state.verses || []);
             esfera.versiculoCard(verse, imagePath, Number(dateKey.slice(8)));
@@ -6688,8 +6700,9 @@ async function esferaPostsTick({ force = false } = {}) {
             caption = `${item.question}\n\n${item.caption}`;
             label = `Pregunta: ${item.question}`;
           }
-          const result = await publishFacebookPhoto({ pageId, imageUrl: `${facebookVideoBaseUrl}/media/post-image/${imageName}`, caption, scheduledPublishTime });
-          day[slot.key] = { ok: true, id: result.response?.id || result.response?.post_id || null, page: slot.pageKey, scheduled_for: new Date(scheduledPublishTime ? at : Date.now()).toISOString(), label };
+          const result = await publishFacebookPhoto({ pageId, imageUrl: `${facebookVideoBaseUrl}/media/post-image/${imageName}`, caption, scheduledPublishTime, aiGenerated });
+          day[slot.key] = { ok: true, id: result.response?.id || result.response?.post_id || null, page: slot.pageKey, scheduled_for: new Date(scheduledPublishTime ? at : Date.now()).toISOString(), label, ...(day[slot.key]?.sabiasId ? { sabiasId: day[slot.key].sabiasId, aiLabel: result.response?.aiLabel?.ok ?? null } : {}) };
+          if (slot.key.startsWith('sabias')) state.sabias = [...(state.sabias || []), day[slot.key].sabiasId].slice(-200);
           if (slot.key === 'truco') state.trucos = [...(state.trucos || []), day.trucoTitle].slice(-200);
           if (slot.key === 'vida-versiculo') state.verses = [...(state.verses || []), day.verseRef].slice(-200);
           if (slot.key === 'vida-oracion') state.prayers = [...(state.prayers || []), day.prayerKey].slice(-200);
@@ -7074,6 +7087,150 @@ function sendFileWithRange(req, res, file, type) {
   return fs.createReadStream(file).pipe(res);
 }
 
+// ---------- "¿Sabias que...?" en el Studio: banco, ilustraciones, aprobacion y horarios ----------
+const sabiasDir = path.join(dataDir, 'sabias-img');
+const sabiasApprovedPath = path.join(sabiasDir, 'approved.json');
+const sabiasTags = ['dominicana', 'historia', 'cultura', 'naturaleza', 'pelota', 'ciencia'];
+const sabiasRegenQueue = [];
+const sabiasRegenErrors = {};
+let sabiasRegenRunning = null;
+
+function sabiasModule() {
+  return require('/app/tools/esfera-posts.js');
+}
+
+function setSabiasApproved(id, approved) {
+  const list = new Set(readJson(sabiasApprovedPath, []));
+  if (approved) list.add(id); else list.delete(id);
+  fs.mkdirSync(sabiasDir, { recursive: true });
+  writeJson(sabiasApprovedPath, [...list]);
+}
+
+function sabiasStudioState() {
+  const esfera = sabiasModule();
+  const bank = esfera.loadSabias(dataDir);
+  const approved = new Set(readJson(sabiasApprovedPath, []));
+  const state = readJson(esferaPostsPath, { days: {} });
+  const usedList = state.sabias || [];
+  const history = [];
+  for (const [date, day] of Object.entries(state.days || {})) {
+    for (const [slot, value] of Object.entries(day || {})) if (slot.startsWith('sabias')) history.push({ date, slot, ...value });
+  }
+  history.sort((a, b) => `${b.date}${b.slot}`.localeCompare(`${a.date}${a.slot}`));
+  const items = bank.map((item) => {
+    const file = esfera.sabiasImagePath(item, dataDir);
+    const hasImage = fs.existsSync(file);
+    return {
+      ...item,
+      hasImage,
+      imageVersion: hasImage ? Math.round(fs.statSync(file).mtimeMs) : 0,
+      approved: approved.has(item.id),
+      usedCount: usedList.filter((id) => id === item.id).length,
+      regenerating: sabiasRegenRunning === item.id || sabiasRegenQueue.includes(item.id),
+      regenError: sabiasRegenErrors[item.id] || null,
+    };
+  });
+  const ready = items.filter((item) => item.approved && item.hasImage);
+  const upcoming = [...ready.filter((item) => !usedList.includes(item.id)), ...ready.filter((item) => usedList.includes(item.id))].map((item) => item.id);
+  const settings = esferaSettings();
+  return { ok: true, settings: { times: settings.sabias || [], enabled: settings.enabled !== false }, items, history: history.slice(0, 40), readyCount: ready.length, upcoming, tags: sabiasTags };
+}
+
+async function sabiasRegenWorker() {
+  if (sabiasRegenRunning) return;
+  while (sabiasRegenQueue.length) {
+    const id = sabiasRegenQueue.shift();
+    sabiasRegenRunning = id;
+    try {
+      const esfera = sabiasModule();
+      const item = esfera.loadSabias(dataDir).find((other) => other.id === id);
+      if (!item) continue;
+      let buffer;
+      // Si la GPU esta ocupada con un video, sdcpp falla: se espera y se reintenta.
+      for (let attempt = 1; ; attempt += 1) {
+        try { buffer = await requestLocalImage(item.prompt, '1024x1024'); break; } catch (error) {
+          if (attempt >= 8) throw error;
+          await sleep(60_000);
+        }
+      }
+      fs.mkdirSync(sabiasDir, { recursive: true });
+      fs.writeFileSync(esfera.sabiasImagePath(item, dataDir), buffer);
+      setSabiasApproved(id, false);
+      delete sabiasRegenErrors[id];
+    } catch (error) {
+      sabiasRegenErrors[id] = error.message.split('\n')[0].slice(0, 200);
+      console.warn(`[sabias] ${id}: ${sabiasRegenErrors[id]}`);
+    }
+  }
+  sabiasRegenRunning = null;
+}
+
+function sabiasQueueRegen(id) {
+  if (sabiasRegenRunning !== id && !sabiasRegenQueue.includes(id)) sabiasRegenQueue.push(id);
+  sabiasRegenWorker().catch(() => {});
+}
+
+function sabiasSlug(text) {
+  return String(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'dato';
+}
+
+function sabiasSave(body) {
+  const esfera = sabiasModule();
+  const bank = esfera.loadSabias(dataDir);
+  const title = String(body.title || '').trim();
+  const caption = String(body.caption || '').replace(/\r/g, '').trim();
+  const prompt = String(body.prompt || '').trim();
+  const tag = sabiasTags.includes(body.tag) ? body.tag : 'dominicana';
+  if (title.length < 10 || title.length > 120) throw new Error('El título debe tener entre 10 y 120 caracteres.');
+  if (caption.length < 40 || caption.length > 2000) throw new Error('El texto debe tener entre 40 y 2.000 caracteres.');
+  if (prompt.length < 10 || prompt.length > 600) throw new Error('La descripción de la imagen debe tener entre 10 y 600 caracteres.');
+  let item = body.id ? bank.find((other) => other.id === body.id) : null;
+  const isNew = !item;
+  if (isNew) {
+    let id = sabiasSlug(title);
+    while (bank.some((other) => other.id === id)) id = `${id}-${Math.floor(Math.random() * 90 + 10)}`;
+    item = { id };
+    bank.push(item);
+  }
+  const promptChanged = item.prompt !== prompt;
+  Object.assign(item, { title, tag, prompt, caption });
+  writeJson(path.join(dataDir, 'sabias.json'), bank);
+  if (isNew) sabiasQueueRegen(item.id);
+  return { ok: true, id: item.id, isNew, promptChanged };
+}
+
+function sabiasDelete(id) {
+  const esfera = sabiasModule();
+  const bank = esfera.loadSabias(dataDir);
+  const item = bank.find((other) => other.id === id);
+  if (!item) throw new Error('No existe ese dato.');
+  writeJson(path.join(dataDir, 'sabias.json'), bank.filter((other) => other.id !== id));
+  setSabiasApproved(id, false);
+  fs.rmSync(esfera.sabiasImagePath(item, dataDir), { force: true });
+  return { ok: true };
+}
+
+function sabiasSaveTimes(body) {
+  const times = (Array.isArray(body.times) ? body.times : []).map((time) => String(time).trim()).filter(Boolean);
+  if (times.length > 4) throw new Error('Máximo 4 horarios al día.');
+  for (const time of times) if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error(`Hora no válida: ${time} (usa HH:MM).`);
+  const saved = readJson(studioSettingsPath, {});
+  writeJson(studioSettingsPath, { ...saved, esferaPosts: { ...(saved.esferaPosts || {}), sabias: [...new Set(times)].sort() } });
+  fs.chmodSync(studioSettingsPath, 0o600);
+  return { ok: true, times: esferaSettings().sabias };
+}
+
+function sabiasPreviewCard(id) {
+  const esfera = sabiasModule();
+  const item = esfera.loadSabias(dataDir).find((other) => other.id === id);
+  if (!item) return null;
+  const image = esfera.sabiasImagePath(item, dataDir);
+  if (!fs.existsSync(image)) return null;
+  const out = path.join(os.tmpdir(), `sabias-preview-${item.id}.png`);
+  esfera.sabiasCard(item, image, out);
+  return { file: out, caption: esfera.sabiasCaption(item) };
+}
+
 async function handleStudio(req, res, url) {
   const route = url.pathname.slice('/api/studio/'.length);
   if (route === 'login' && req.method === 'POST') {
@@ -7098,8 +7255,25 @@ async function handleStudio(req, res, url) {
       if (!file) return send(res, 404, 'Not found');
       return sendFileWithRange(req, res, file, file.endsWith('.png') ? 'image/png' : 'video/mp4');
     }
+    if (route === 'sabias' && req.method === 'GET') return json(res, 200, sabiasStudioState());
+    if (route === 'sabias-image' && req.method === 'GET') {
+      const item = sabiasModule().loadSabias(dataDir).find((other) => other.id === url.searchParams.get('id'));
+      const file = item && sabiasModule().sabiasImagePath(item, dataDir);
+      if (!file || !fs.existsSync(file)) return send(res, 404, 'Not found');
+      return sendFileWithRange(req, res, file, 'image/png');
+    }
+    if (route === 'sabias-card' && req.method === 'GET') {
+      const preview = sabiasPreviewCard(url.searchParams.get('id'));
+      if (!preview) return send(res, 404, 'Not found');
+      return sendFileWithRange(req, res, preview.file, 'image/png');
+    }
     if (req.method !== 'POST') return json(res, 404, { ok: false, error: 'Ruta no encontrada.' });
     const body = await readJsonBody(req);
+    if (route === 'sabias-approve') { setSabiasApproved(String(body.id || ''), Boolean(body.approved)); return json(res, 200, { ok: true }); }
+    if (route === 'sabias-regen') { sabiasQueueRegen(String(body.id || '')); return json(res, 200, { ok: true }); }
+    if (route === 'sabias-save') return json(res, 200, sabiasSave(body));
+    if (route === 'sabias-delete') return json(res, 200, sabiasDelete(String(body.id || '')));
+    if (route === 'sabias-times') return json(res, 200, sabiasSaveTimes(body));
     if (route === 'generate') return json(res, 200, studioStartGeneration(body));
     if (route === 'approve') {
       const result = await publishGeneratedVideo(`APROBAR ${String(body.contentId || '')}`, body);

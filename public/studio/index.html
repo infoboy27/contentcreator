@@ -153,6 +153,7 @@ ol.steps li { margin-bottom: 4px; }
       <button data-tab="historial">Historial</button>
       <button data-tab="pruebas">Pruebas</button>
       <button data-tab="monetizacion">Monetización</button>
+      <button data-tab="sabias">¿Sabías que?</button>
       <button data-tab="canales">Canales <span class="count" id="channelAlert" hidden>!</span></button>
       <button data-tab="ajustes">Ajustes</button>
     </nav>
@@ -197,6 +198,38 @@ ol.steps li { margin-bottom: 4px; }
         <div class="row"><span class="small muted" id="monUpdated"></span><button class="btn" id="monRefresh">Actualizar</button></div></div>
       <p class="small muted">Requisitos de cada plataforma (diciembre 2026). Se guarda un registro diario para ver la tendencia. Las cifras de YouTube vienen de YouTube Analytics; las de Facebook, de la API de Meta.</p>
       <div id="monBox" class="channels"><p class="muted">Cargando…</p></div>
+    </section>
+
+    <section id="sabias">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">¿Sabías que…? · fotos de EsferaClick</h2>
+        <div class="row"><button class="btn" id="sabRefresh">Actualizar</button><button class="btn primary" id="sabNew">+ Nuevo dato</button></div></div>
+      <p class="small muted">Cada post es una ilustración de IA, un título en forma de pregunta y un texto largo, el formato de las páginas de datos que ganan con fotos. Solo se publican los datos con la <b>ilustración aprobada</b>. Van con la etiqueta de IA de Meta. Evita temas de salud: Meta castiga la desinformación médica.</p>
+      <div class="grid2" style="margin-bottom:16px">
+        <div class="card">
+          <h2>Horarios</h2>
+          <div class="row"><input type="text" id="sabTimes" placeholder="12:30, 18:30" style="max-width:220px"><button class="btn" id="sabTimesSave">Guardar</button></div>
+          <p class="small muted" id="sabSummary" style="margin-bottom:0"></p>
+        </div>
+        <div class="card">
+          <h2>Últimos posts</h2>
+          <div id="sabHistory" class="small"></div>
+        </div>
+      </div>
+      <div class="card" id="sabForm" hidden style="margin-bottom:16px">
+        <h2 id="sabFormTitle">Nuevo dato</h2>
+        <input type="hidden" id="sabId">
+        <label class="field"><span>Título (la pregunta o el gancho que va en la imagen)</span><input type="text" id="sabTitle" maxlength="120"></label>
+        <label class="field"><span>Tema</span><select id="sabTag"></select></label>
+        <label class="field"><span>Texto del post (se publica tal cual, con los hashtags al final)</span><textarea id="sabCaption" rows="9"></textarea></label>
+        <label class="field"><span>Descripción de la imagen para la IA (mejor en inglés; termina con "no text")</span><textarea id="sabPrompt" rows="3"></textarea></label>
+        <div class="row"><button class="btn primary" id="sabSave">Guardar</button><button class="btn" id="sabCancel">Cancelar</button><span class="small muted">Al crear un dato nuevo se hace su ilustración sola (tarda 1-3 min).</span></div>
+      </div>
+      <div class="videos" id="sabList"><p class="muted">Cargando…</p></div>
+      <dialog id="sabDialog" style="max-width:min(92vw,560px);border:1px solid var(--line);border-radius:14px;background:var(--panel);color:var(--text);padding:16px">
+        <img id="sabDialogImg" alt="" style="width:100%;border-radius:10px;display:block">
+        <pre id="sabDialogText" class="small" style="white-space:pre-wrap;font:inherit;margin:12px 0"></pre>
+        <div class="row" style="justify-content:flex-end"><button class="btn" id="sabDialogClose">Cerrar</button></div>
+      </dialog>
     </section>
 
     <section id="canales">
@@ -445,12 +478,118 @@ $('#monBox').addEventListener('click', async (event) => {
   } catch (error) { toast(error.message); }
 });
 
+// ---------- ¿Sabías que? ----------
+let sabData = null;
+let sabTimer = null;
+const SAB_TAGS = { dominicana: 'Dominicana', historia: 'Historia', cultura: 'Cultura', naturaleza: 'Naturaleza', pelota: 'Pelota', ciencia: 'Ciencia' };
+function sabStatus(item) {
+  if (item.regenerating) return '<span class="chip warn">Haciendo la ilustración…</span>';
+  if (item.regenError) return `<span class="chip bad" title="${esc(item.regenError)}">Falló la ilustración</span>`;
+  if (!item.hasImage) return '<span class="chip bad">Sin ilustración</span>';
+  return item.approved ? '<span class="chip ok">Aprobada</span>' : '<span class="chip warn">Revisar ilustración</span>';
+}
+function sabCard(item, position) {
+  const img = item.hasImage ? `<img src="/api/studio/sabias-image?id=${encodeURIComponent(item.id)}&v=${item.imageVersion}" alt="" loading="lazy" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;display:block;cursor:pointer" data-sab-view="${esc(item.id)}">`
+    : '<div style="aspect-ratio:1;border-radius:10px;background:var(--panel-2);display:grid;place-items:center" class="muted small">Sin imagen</div>';
+  return `<div class="card">
+    ${img}
+    <div class="chips" style="margin:10px 0 6px">${sabStatus(item)}<span class="chip">${esc(SAB_TAGS[item.tag] || item.tag)}</span>${item.usedCount ? `<span class="chip">Publicado ${item.usedCount}×</span>` : ''}${position >= 0 ? `<span class="chip">En cola: #${position + 1}</span>` : ''}</div>
+    <h3 style="margin:0 0 8px;font-size:16px">${esc(item.title)}</h3>
+    <div class="row">
+      ${item.hasImage && !item.regenerating ? (item.approved ? `<button class="btn" data-sab-approve="${esc(item.id)}" data-v="0">Quitar aprobación</button>` : `<button class="btn ok" data-sab-approve="${esc(item.id)}" data-v="1">Aprobar</button>`) : ''}
+      ${item.hasImage ? `<button class="btn" data-sab-view="${esc(item.id)}">Ver post</button>` : ''}
+      <button class="btn" data-sab-regen="${esc(item.id)}" ${item.regenerating ? 'disabled' : ''}>Rehacer imagen</button>
+      <button class="btn" data-sab-edit="${esc(item.id)}">Editar</button>
+      <button class="btn bad" data-sab-delete="${esc(item.id)}">Borrar</button>
+    </div>
+  </div>`;
+}
+async function loadSabias() {
+  clearTimeout(sabTimer);
+  try {
+    sabData = await api('sabias');
+    $('#sabTag').innerHTML = sabData.tags.map((tag) => `<option value="${tag}">${esc(SAB_TAGS[tag] || tag)}</option>`).join('');
+    if (document.activeElement !== $('#sabTimes')) $('#sabTimes').value = sabData.settings.times.join(', ');
+    const review = sabData.items.filter((item) => item.hasImage && !item.approved && !item.regenerating).length;
+    const perDay = sabData.settings.times.length || 0;
+    $('#sabSummary').innerHTML = `${sabData.readyCount} listos para publicar${perDay ? ` · alcanza para ~${Math.floor(sabData.readyCount / perDay)} días` : ' · sección apagada (sin horarios)'}${review ? ` · <b>${review} por revisar</b>` : ''}`;
+    $('#sabHistory').innerHTML = sabData.history.length ? sabData.history.slice(0, 8).map((row) => {
+      const item = sabData.items.find((other) => other.id === row.sabiasId);
+      const status = row.ok ? `<span class="chip ok">${row.scheduled_for && Date.parse(row.scheduled_for) > Date.now() ? 'Programado' : 'Publicado'}</span>${row.aiLabel === false ? ' <span class="chip bad">sin etiqueta IA</span>' : ''}` : row.skipped ? `<span class="chip">Omitido</span> <span class="muted">${esc(row.reason || row.error || '')}</span>` : `<span class="chip bad">Error</span> <span class="muted">${esc(row.error || '')}</span>`;
+      return `<div style="padding:4px 0;border-bottom:1px solid var(--line)">${esc(row.date.slice(5))} ${esc(row.slot === 'sabias-1' ? sabData.settings.times[0] || '' : sabData.settings.times[1] || '')} · ${esc(item?.title || row.sabiasId || '—')} ${status}</div>`;
+    }).join('') : '<p class="muted">Todavía no se ha publicado ninguno.</p>';
+    const order = new Map(sabData.upcoming.map((id, index) => [id, index]));
+    const rank = (item) => item.regenerating || (item.hasImage && !item.approved) ? 0 : !item.hasImage ? 1 : 2;
+    const items = [...sabData.items].sort((a, b) => rank(a) - rank(b) || (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999));
+    $('#sabList').innerHTML = items.map((item) => sabCard(item, order.has(item.id) ? order.get(item.id) : -1)).join('');
+    if (sabData.items.some((item) => item.regenerating) && $('#sabias').classList.contains('on')) sabTimer = setTimeout(loadSabias, 20000);
+  } catch (error) {
+    $('#sabList').innerHTML = `<p style="color:var(--bad)">${esc(error.message)}</p>`;
+  }
+}
+function sabOpenForm(item = null) {
+  $('#sabForm').hidden = false;
+  $('#sabFormTitle').textContent = item ? 'Editar dato' : 'Nuevo dato';
+  $('#sabId').value = item?.id || '';
+  $('#sabTitle').value = item?.title || '';
+  $('#sabTag').value = item?.tag || 'dominicana';
+  $('#sabCaption').value = item?.caption || '';
+  $('#sabPrompt').value = item?.prompt || '';
+  $('#sabForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('#sabTitle').focus();
+}
+$('#sabRefresh').addEventListener('click', loadSabias);
+$('#sabNew').addEventListener('click', () => sabOpenForm());
+$('#sabCancel').addEventListener('click', () => { $('#sabForm').hidden = true; });
+$('#sabDialogClose').addEventListener('click', () => $('#sabDialog').close());
+$('#sabTimesSave').addEventListener('click', async () => {
+  try {
+    const times = $('#sabTimes').value.split(/[,\s]+/).filter(Boolean);
+    await api('sabias-times', { times });
+    toast(times.length ? 'Horarios guardados' : 'Sección apagada');
+    loadSabias();
+  } catch (error) { toast(error.message); }
+});
+$('#sabSave').addEventListener('click', async () => {
+  const id = $('#sabId').value;
+  try {
+    const result = await api('sabias-save', { id: id || undefined, title: $('#sabTitle').value, tag: $('#sabTag').value, caption: $('#sabCaption').value, prompt: $('#sabPrompt').value });
+    $('#sabForm').hidden = true;
+    toast(result.isNew ? 'Guardado. Haciendo la ilustración…' : result.promptChanged ? 'Guardado. Cambiaste la imagen: pulsa "Rehacer imagen"' : 'Guardado');
+    loadSabias();
+  } catch (error) { toast(error.message); }
+});
+$('#sabList').addEventListener('click', async (event) => {
+  const el = event.target.closest('[data-sab-approve],[data-sab-regen],[data-sab-edit],[data-sab-delete],[data-sab-view]');
+  if (!el) return;
+  const d = el.dataset;
+  try {
+    if (d.sabApprove) { await api('sabias-approve', { id: d.sabApprove, approved: d.v === '1' }); return loadSabias(); }
+    if (d.sabRegen) {
+      if (!confirm('¿Rehacer la ilustración? La actual se reemplaza y habrá que aprobarla de nuevo.')) return;
+      await api('sabias-regen', { id: d.sabRegen }); toast('Haciendo la ilustración (1-3 min)…'); return loadSabias();
+    }
+    if (d.sabEdit) return sabOpenForm(sabData.items.find((item) => item.id === d.sabEdit));
+    if (d.sabDelete) {
+      if (!confirm('¿Borrar este dato y su ilustración?')) return;
+      await api('sabias-delete', { id: d.sabDelete }); return loadSabias();
+    }
+    if (d.sabView) {
+      const item = sabData.items.find((other) => other.id === d.sabView);
+      $('#sabDialogImg').src = `/api/studio/sabias-card?id=${encodeURIComponent(item.id)}&v=${item.imageVersion}-${Date.now()}`;
+      $('#sabDialogText').textContent = item.title + '\n\n' + item.caption;
+      $('#sabDialog').showModal();
+    }
+  } catch (error) { toast(error.message); }
+});
+
 function selectTab(tab) {
   $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   $$('main section').forEach((s) => s.classList.toggle('on', s.id === tab));
   storage('cc-tab', tab);
   if (tab === 'canales' || tab === 'ajustes') loadChannels();
   if (tab === 'monetizacion') loadMonetization();
+  if (tab === 'sabias') loadSabias();
   if (tab === 'canales' && !$('#perfBox').dataset.loaded) { $('#perfBox').dataset.loaded = '1'; loadPerformance(); }
 }
 $('#tabs').addEventListener('click', (event) => {

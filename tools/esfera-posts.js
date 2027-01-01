@@ -96,7 +96,7 @@ function wrap(value, maxChars) {
   return lines;
 }
 
-function renderCard(events, background, outPath) {
+function renderCard(events, background, outPath, overlay = null) {
   const assPath = `${outPath}.ass`;
   const body = events.map((event) => `Dialogue: 0,0:00:00.00,0:00:05.00,Base,,0,0,0,,${event}`).join('\n');
   fs.writeFileSync(assPath, `[Script Info]
@@ -114,8 +114,15 @@ Style: Base,DejaVu Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,1
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 ${body}
 `);
-  execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', `color=c=${background.replace('#', '0x')}:s=${W}x${H}:d=1`,
-    '-vf', `ass=${assPath}`, '-frames:v', '1', outPath]);
+  const base = ['-y', '-v', 'error', '-f', 'lavfi', '-i', `color=c=${background.replace('#', '0x')}:s=${W}x${H}:d=1`];
+  if (overlay) {
+    // Imagen encima del fondo (p. ej. la ilustracion de "¿Sabias que...?") y el texto ASS arriba de todo.
+    execFileSync('ffmpeg', [...base, '-i', overlay.image, '-filter_complex',
+      `[1:v]scale=${overlay.w}:${overlay.h}:force_original_aspect_ratio=increase,crop=${overlay.w}:${overlay.h}[img];[0:v][img]overlay=${overlay.x}:${overlay.y},ass=${assPath}`,
+      '-frames:v', '1', outPath]);
+  } else {
+    execFileSync('ffmpeg', [...base, '-vf', `ass=${assPath}`, '-frames:v', '1', outPath]);
+  }
   fs.rmSync(assPath, { force: true });
   return outPath;
 }
@@ -245,6 +252,50 @@ function nextTruco(used = []) {
   const bank = JSON.parse(fs.readFileSync(path.join(__dirname, 'trucos-abuela.json'), 'utf8'));
   const fresh = bank.filter((item) => !used.includes(item.title));
   return (fresh.length ? fresh : bank)[0];
+}
+
+// ---------- "¿Sabias que...?": ilustracion grande + titulo gancho + texto largo (estilo paginas de datos) ----------
+const SABIAS_BAND = 270;
+const SABIAS_ACCENT = { naturaleza: '#00b894', dominicana: '#ffd23f', historia: '#f0a35e', cultura: '#ff6b6b', pelota: '#4dabf7', ciencia: '#a78bfa' };
+
+// El banco se edita desde el Studio (data/sabias.json); tools/sabias.json es la semilla inicial.
+function loadSabias(dataDir = null) {
+  const edited = dataDir ? path.join(dataDir, 'sabias.json') : null;
+  const file = edited && fs.existsSync(edited) ? edited : path.join(__dirname, 'sabias.json');
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function sabiasImagePath(item, dataDir) {
+  return path.join(dataDir, 'sabias-img', `${item.id}.png`);
+}
+
+// Siguiente dato sin repetir que ya tenga su ilustracion revisada (approved en sabias-img/approved.json).
+function nextSabias(used = [], dataDir) {
+  const approvedPath = path.join(dataDir, 'sabias-img', 'approved.json');
+  const approved = fs.existsSync(approvedPath) ? JSON.parse(fs.readFileSync(approvedPath, 'utf8')) : [];
+  const ready = loadSabias(dataDir).filter((item) => approved.includes(item.id) && fs.existsSync(sabiasImagePath(item, dataDir)));
+  const fresh = ready.filter((item) => !used.includes(item.id));
+  return (fresh.length ? fresh : ready)[0] || null;
+}
+
+function sabiasCard(item, imagePath, outPath) {
+  const accent = SABIAS_ACCENT[item.tag] || '#ffd23f';
+  const lines = wrap(item.title, 30).slice(0, 3);
+  const size = lines.length > 2 ? 56 : 64;
+  const lineH = size * 1.18;
+  const top = 64 + (SABIAS_BAND - 64 - lines.length * lineH) / 2;
+  const events = [
+    rect(0, SABIAS_BAND - 8, W, 8, accent),
+    text(48, 22, '¿SABÍAS QUE…?', { size: 30, bold: true, color: accent }),
+    text(W - 48, 22, 'EsferaClick', { size: 30, bold: true, align: 9 }),
+    ...lines.map((line, index) => text(W / 2, top + index * lineH, line, { size, bold: true, align: 8 })),
+  ];
+  return renderCard(events, '#101826', outPath, { image: imagePath, x: 0, y: SABIAS_BAND, w: W, h: H - SABIAS_BAND });
+}
+
+function sabiasCaption(item) {
+  const tags = { naturaleza: '#Naturaleza', dominicana: '#RepúblicaDominicana', historia: '#HistoriaDominicana', cultura: '#CulturaDominicana', pelota: '#BéisbolDominicano', ciencia: '#Ciencia' };
+  return `${item.title}\n\n${item.caption}\n\n#SabíasQue ${tags[item.tag] || '#Curiosidades'} #EsferaClick\n\n🖼️ Ilustración creada con IA.`;
 }
 
 // ---------- Vida con Dios: versiculo de la manana y oracion de la noche ----------
@@ -447,6 +498,11 @@ async function generateQuestions({ ollamaBaseUrl, model, themes, context = '', r
 }
 
 module.exports = {
+  loadSabias,
+  sabiasImagePath,
+  nextSabias,
+  sabiasCard,
+  sabiasCaption,
   versiculoCard,
   oracionCard,
   verseFor,
